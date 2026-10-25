@@ -28,8 +28,9 @@
 #   julia --project scripts/run_suite.jl --family piecewise --regime independent --equiv constraint
 #
 # Options (env vars from iterative_seeded_max.jl — EQUIV, USE_EGRAPH, ROUND_ENUM,
-# MAX_DEPTH, MAX_SIZE, MAX_COST, ROUNDS, PROBLEM_TIME — still apply; the flags below
-# set them per run):
+# MAX_DEPTH, MAX_SIZE, MAX_COST, ROUNDS, PROBLEM_TIME, SAT_FACTS — still apply; the flags
+# below set them per run). SAT_FACTS selects the scorer: off (default) | cache | lemmas |
+# witnesses | full — see src/PartialSat/SatFacts.jl and scripts/benchmark_sat_facts.jl.
 #   --family      array_search | piecewise | max      (required)
 #   --tier        d0 | d1 | d2                        (default d0)
 #   --granularity conj | split | witness              (max only, default split)

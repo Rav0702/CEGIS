@@ -161,7 +161,7 @@ mode; otherwise every guard in the grammar would collapse into a single bank
 entry and the search could not build conditions at all.
 """
 function make_program_to_signature(spec, grammar, css; mode::Symbol=:observational,
-                                   n_samples::Int=32, seed::Int=1234)
+                                   n_samples::Int=32, seed::Int=1234, scorer=nothing)
     obs = make_program_to_outputs(spec, grammar; n_samples, seed)
     seen = Dict{Symbol,Set{Vector{UInt64}}}()   # for counting only
     function count_and_return(sig, T)
@@ -187,7 +187,8 @@ function make_program_to_signature(spec, grammar, css; mode::Symbol=:observation
         else
             try
                 exprs = PS.candidate_exprs_from_rulenode(spec, grammar, prog)
-                r = PS.evaluate_partial_satisfaction(css, exprs)
+                r = scorer === nothing ? PS.evaluate_partial_satisfaction(css, exprs) :
+                                         PS.score!(scorer, prog, exprs)
                 mode === :both ? Any[Any[r.satisfied...]..., obs(prog)...] :
                                  Any[r.satisfied...]
             catch
@@ -211,10 +212,47 @@ function print_history(name::AbstractString, history::Vector{NamedTuple})
     end
 end
 
+"""
+    make_fact_scorer(spec, grammar, css, mode) -> Union{Nothing, PS.FactScorer}
+
+`SAT_FACTS` modes: `off` (plain scorer, the historical behaviour), `cache` (results
+cached per program, nothing inferred), `lemmas` (cache + lemma inference),
+`witnesses` (cache + stored counterexamples), `full` (all three).
+"""
+function make_fact_scorer(spec, grammar, css, mode::Symbol)
+    mode === :off && return nothing
+    mode in (:cache, :lemmas, :witnesses, :full) ||
+        error("SAT_FACTS must be off, cache, lemmas, witnesses or full; got $mode")
+    fs = PS.FactScorer(spec, grammar, css;
+        use_lemmas = mode in (:lemmas, :full), use_witnesses = mode in (:witnesses, :full),
+        verbose = true)
+    println("   fact scorer: SAT_FACTS=$mode")
+    return fs
+end
+
+"""Per-round Z3 usage, and how the fact scorer decided constraints (when enabled)."""
+function print_fact_stats(scorer, before, z3_checks, z3_time, round_wall)
+    line = "   z3: $(z3_checks) per-constraint checks, $(round(z3_time, digits = 2))s of $(round(round_wall, digits = 1))s round"
+    if scorer !== nothing
+        now = PS.snapshot(scorer.stats)
+        d(f) = getfield(now, f) - getfield(before, f)
+        slots = d(:slots)
+        pct(x) = slots == 0 ? "0%" : string(round(100 * x / slots, digits = 1), "%")
+        line *= "  |  facts: requests=$(d(:calls)) cache-hits=$(d(:cache_hits)) scored=$(d(:fresh)) " *
+                "slots=$slots lemma=$(d(:by_lemma)) ($(pct(d(:by_lemma)))) " *
+                "witness=$(d(:by_witness)) ($(pct(d(:by_witness)))) z3=$(d(:z3_checks)) ($(pct(d(:z3_checks)))) " *
+                "child-misses=$(d(:child_misses)) pool=$(length(scorer.witnesses)) " *
+                "t[lemma/witness/z3]=$(round(d(:t_lemma), digits = 2))/$(round(d(:t_witness), digits = 2))/$(round(d(:t_z3), digits = 2))s"
+    end
+    println(line)
+    flush(stdout)
+end
+
 function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Float64,
                     max_depth::Int, max_size::Int, max_cost::Float64, top_k::Int=20,
                     max_total_time::Float64=Inf, grammar=nothing,
-                    initial_seeds::Vector{RuleNode}=RuleNode[])
+                    initial_seeds::Vector{RuleNode}=RuleNode[],
+                    sat_facts::Symbol=Symbol(get(ENV, "SAT_FACTS", "off")))
     spec = CEX.parse_spec_from_file(path)
     grammar = grammar === nothing ? CEGIS.build_grammar_from_spec(path) : grammar
 
@@ -260,7 +298,8 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
     equiv_mode = Symbol(get(ENV, "EQUIV", "observational"))
     equiv_mode in (:observational, :constraint, :both) ||
         error("EQUIV must be observational, constraint or both; got $equiv_mode")
-    prog_outputs = make_program_to_signature(spec, grammar, css; mode = equiv_mode)
+    scorer = make_fact_scorer(spec, grammar, css, sat_facts)
+    prog_outputs = make_program_to_signature(spec, grammar, css; mode = equiv_mode, scorer)
     println("   bank equivalence: $equiv_mode" *
             (equiv_mode === :observational ? " (32 sampled inputs)" :
              " (satisfied-constraint subset, Z3-proved; guards stay behavioural)"))
@@ -298,8 +337,11 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
         # considers), because only the latter can interrupt a combine layer. A little
         # slack keeps the inner deadline from pre-empting the loop's own clean exit.
         arm_round_deadline!(this_round_time * 1.05)
+        z3_count0, z3_time0 = CEX.CSAT_CHECK_COUNT[], CEX.CSAT_CHECK_TIME[]
+        facts0 = scorer === nothing ? nothing : PS.snapshot(scorer.stats)
+        t_round0 = time()
         res = try
-            PS.guided_partial_search(spec, grammar, iterator;
+            PS.guided_partial_search(spec, grammar, iterator; scorer,
                 max_enumerations = round_enum, max_time = this_round_time,
                 csat_solver = css, bank, seen, verbose = true,
                 log_every = parse(Int, get(ENV, "LOG_EVERY", "1000")))
@@ -313,6 +355,10 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
             disarm_round_deadline!()
         end
 
+        round_wall = time() - t_round0
+        z3_checks = CEX.CSAT_CHECK_COUNT[] - z3_count0
+        z3_time = CEX.CSAT_CHECK_TIME[] - z3_time0
+        print_fact_stats(scorer, facts0, z3_checks, z3_time, round_wall)
         kept = SIG_CALLS[] - SIG_DUPES[]
         pct = SIG_CALLS[] == 0 ? "n/a" : string(round(100 * SIG_DUPES[] / SIG_CALLS[], digits=1), "%")
         println("   equivalence gate ($equiv_mode): reached=$(SIG_CALLS[]) " *
@@ -327,7 +373,9 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
                           n_total = best === nothing ? length(spec.constraints) : best.result.n_total,
                           size = best === nothing ? 0 : best.size,
                           expr = best === nothing ? nothing : best.expr,
-                          elapsed = time() - t0))
+                          elapsed = time() - t0,
+                          round_wall, z3_checks, z3_time,
+                          facts = scorer === nothing ? nothing : PS.snapshot(scorer.stats)))
         println("   round $r: enumerated=$(res.enumerated) scored=$(res.scored) " *
                 "best=$(best === nothing ? "-" : "$(best.result.n_satisfied)/$(best.result.n_total)  $(best.expr)") " *
                 " subsets=$(length(bank.by_subset))  elapsed=$(round(time() - t0, digits=1))s")
