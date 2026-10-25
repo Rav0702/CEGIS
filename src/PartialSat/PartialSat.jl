@@ -50,6 +50,7 @@ const CHECK_TREE_CALLS = Ref(0)     # number of programs constraint-checked befo
 const CHECK_TREE_PRUNED = Ref(0)    # programs rejected from the bank by a constraint
 
 export PartialSatResult, PartialSolutionBank, BankEntry,
+       FactScorer, FactStats, score!,
        evaluate_partial_satisfaction, candidate_exprs_from_rulenode,
        record!, building_blocks, complementary_cover, guided_partial_search,
        collect_satisfying, SeededCostBUIterator,
@@ -311,6 +312,10 @@ warnings, and `log_every > 0` prints a progress line every `log_every`
 candidates. A final summary reports enumerations, skips, and total unknown checks
 so you can confirm every constraint was actually decided by Z3.
 
+Scoring uses, in order of preference: `scorer` (a `FactScorer`, which caches results and
+decides constraints by lemma or stored counterexample before asking Z3), `csat_solver`
+(the warm in-process solver), or a subprocess Z3 call per constraint.
+
 Returns `(; full, bank, enumerated, skipped, unknown_checks)` where `full` is the
 `BankEntry` of a complete solution (or `nothing`), and `bank` is the
 `PartialSolutionBank` of building blocks.
@@ -323,6 +328,7 @@ function guided_partial_search(spec::CEXGeneration.Spec,
                                verbose::Bool=false,
                                log_every::Int=0,
                                csat_solver=nothing,
+                               scorer=nothing,
                                bank::Union{Nothing,PartialSolutionBank}=nothing,
                                seen::Union{Nothing,Set{String}}=nothing)
     bank = bank === nothing ? PartialSolutionBank(length(spec.constraints)) : bank
@@ -373,9 +379,9 @@ function guided_partial_search(spec::CEXGeneration.Spec,
         end
 
         _ts = time()
-        result = csat_solver === nothing ?
-            evaluate_partial_satisfaction(spec, exprs) :
-            evaluate_partial_satisfaction(csat_solver, exprs)
+        result = scorer !== nothing ? score!(scorer, program, exprs) :
+                 csat_solver === nothing ? evaluate_partial_satisfaction(spec, exprs) :
+                 evaluate_partial_satisfaction(csat_solver, exprs)
         t_score += time() - _ts
         scored += 1
         readable = rulenode2expr(program, grammar)
@@ -437,5 +443,8 @@ end
 
 # Seeded bottom-up iterator: build new programs on top of collected partials.
 include("SeededBottomUp.jl")
+
+# Fact-reusing scorer: lemmas + stored counterexamples + cache, Z3 only for the rest.
+include("SatFacts.jl")
 
 end # module PartialSat

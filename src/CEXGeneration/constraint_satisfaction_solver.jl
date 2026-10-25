@@ -203,9 +203,19 @@ function _csat_build_candidate(css::ConstraintSatSolver, candidate_exprs::Dict{S
     _csat_to_z3(read_sexprs(b)[1], css.env, css.env.out_is_int ? :int : :bool)
 end
 
+"""
+Process-wide count and wall time of per-constraint `check-sat-assuming` calls on warm
+solvers. Read by the benchmark drivers so every scoring mode is measured the same way.
+"""
+const CSAT_CHECK_COUNT = Ref(0)
+const CSAT_CHECK_TIME  = Ref(0.0)
+
 """`:sat`/`:unsat`/`:unknown` for `(check-sat-assuming (lit))` on the persistent solver."""
 function _csat_check_assuming(css::ConstraintSatSolver, lit::Z3.Expr)::Symbol
+    t = time()
     r = Z3.Libz3.Z3_solver_check_assumptions(css.env.ctx.ctx, css.solver.solver, 1, [lit.expr])
+    CSAT_CHECK_TIME[] += time() - t
+    CSAT_CHECK_COUNT[] += 1
     r == Z3.Libz3.Z3_L_TRUE  ? :sat :
     r == Z3.Libz3.Z3_L_FALSE ? :unsat : :unknown
 end
@@ -219,28 +229,154 @@ Same semantics/return type as the subprocess `check_constraint_satisfaction`.
 function check_constraint_satisfaction(css::ConstraintSatSolver, candidate_exprs::Dict{String,String})::ConstraintSatResult
     n = length(css.constraints)
     n == 0 && return ConstraintSatResult(String[], Bool[], Symbol[])
+    status, _ = check_constraints_masked(css, candidate_exprs, trues(n); witnesses = false)
+    satisfied = [s === :unsat for s in status]
+    return ConstraintSatResult(copy(css.constraints), satisfied, status)
+end
+
+"""
+    check_constraints_masked(css, candidate_exprs, mask; witnesses=true) -> (status, models)
+
+Run the universal check only for the constraints where `mask[i]` is true; the others
+come back as `:skipped`. Statuses are `:unsat` (satisfied for all inputs), `:sat`
+(violated) or `:unknown` (timeout / ill-typed candidate).
+
+With `witnesses=true`, each `:sat` result also returns the violating input read from the
+Z3 model, as a `free var name => value` dict (`nothing` when a value cannot be read as an
+`Int64`/`Bool`). These are the counterexamples the partial-satisfaction fact scorer keeps
+to refute later candidates without calling Z3.
+"""
+function check_constraints_masked(css::ConstraintSatSolver, candidate_exprs::Dict{String,String},
+                                  mask::AbstractVector{Bool}; witnesses::Bool = true)
+    n = length(css.constraints)
+    length(mask) == n || error("mask has length $(length(mask)), expected $n")
+    status = fill(:skipped, n)
+    models = Vector{Union{Nothing,Dict{String,Any}}}(nothing, n)
+    any(mask) || return (status, models)
 
     cand = try
         _csat_build_candidate(css, candidate_exprs)
     catch
         # Ill-typed candidate: like the subprocess path's z3 error, report undetermined.
-        return ConstraintSatResult(copy(css.constraints), fill(false, n), fill(:unknown, n))
+        for i in 1:n
+            mask[i] && (status[i] = :unknown)
+        end
+        return (status, models)
     end
 
-    status = Vector{Symbol}(undef, n)
     Z3.push(css.solver)
     try
         Z3.add(css.solver, _z3_eq(css.env.ctx, css.env.out, cand))
         for i in 1:n
+            mask[i] || continue
             status[i] = _csat_check_assuming(css, css.assume_lits[i])
+            if witnesses && status[i] === :sat
+                models[i] = _csat_model_inputs(css.env, css.solver)
+            end
         end
     finally
         Z3.pop(css.solver)
     end
-    satisfied = [s === :unsat for s in status]
-    return ConstraintSatResult(copy(css.constraints), satisfied, status)
+    return (status, models)
+end
+
+"""Read the free-variable assignment of the solver's current model (after a `:sat` check)."""
+function _csat_model_inputs(env::_CSatEnv, solver::Z3.Solver)::Union{Nothing,Dict{String,Any}}
+    ctx = env.ctx.ctx
+    m = Z3.model(solver)
+    out = Dict{String,Any}()
+    for name in env.free_names
+        v = Ref{Z3.Libz3.Z3_ast}(C_NULL)
+        Z3.Libz3.Z3_model_eval(ctx, m.model, env.varmap[name].expr, true, v) || return nothing
+        if env.var_types[name] === :bool
+            out[name] = Z3.Libz3.Z3_get_bool_value(ctx, v[]) == Z3.Libz3.Z3_L_TRUE
+        else
+            iv = Ref{Int64}(0)
+            Z3.Libz3.Z3_get_numeral_int64(ctx, v[], iv) || return nothing
+            out[name] = iv[]
+        end
+    end
+    return out
 end
 
 function check_constraint_satisfaction(css::ConstraintSatSolver, sfun_name::AbstractString, candidate_expr::AbstractString)::ConstraintSatResult
     check_constraint_satisfaction(css, Dict{String,String}(String(sfun_name) => String(candidate_expr)))
+end
+
+
+# ── Implication checking (for deriving satisfaction lemmas) ─────────────────────
+
+"""
+    substitute_synth_app(constraint, synth_name, term) :: String
+
+Replace every application of `synth_name` in the SMT-LIB `constraint` by the SMT-LIB
+`term`. For canonical specs every application is `(f <free vars>)`, so the result is the
+constraint read as a predicate on the synth-fun's output: `C[out := term]`.
+"""
+function substitute_synth_app(constraint::AbstractString, synth_name::AbstractString,
+                              term::AbstractString)::String
+    t = read_sexprs(term)[1]
+    walk(s) = s isa AbstractString ? s :
+              (!isempty(s) && s[1] == synth_name) ? t : Any[walk(a) for a in s]
+    return sexp_to_str(walk(read_sexprs(constraint)[1]))
+end
+
+"""
+    ImplicationChecker(spec, placeholders; timeout_ms)
+
+Persistent in-process Z3 solver over the spec's free variables plus extra integer
+`placeholders` (standing for arbitrary child values of a grammar operator). Used to prove
+facts of the form `∀ inputs, placeholders: premises ⇒ conclusion`.
+"""
+mutable struct ImplicationChecker
+    env::_CSatEnv
+    solver::Z3.Solver
+end
+
+function ImplicationChecker(spec::Spec, placeholders::Vector{String};
+                            timeout_ms::Integer = CSAT_TIMEOUT_MS[])
+    isempty(spec.synth_funs) && error("ImplicationChecker: spec has no synth-fun")
+    sf = spec.synth_funs[1]
+    ctx = Z3.Context()
+    solver = Z3.Solver(ctx)
+    timeout_ms > 0 && _csat_set_timeout!(ctx, solver, timeout_ms)
+    varmap = Dict{String,Z3.Expr}()
+    var_types = Dict{String,Symbol}()
+    free_names = String[]
+    for fv in spec.free_vars
+        t = fv.sort == "Bool" ? :bool : :int
+        varmap[fv.name] = t == :bool ? Z3.BoolVar(fv.name, ctx) : Z3.IntVar(fv.name, ctx)
+        var_types[fv.name] = t
+        push!(free_names, fv.name)
+    end
+    for p in placeholders
+        haskey(varmap, p) && error("placeholder $p collides with a free variable")
+        varmap[p] = Z3.IntVar(p, ctx)
+        var_types[p] = :int
+    end
+    out_is_int = sf.sort != "Bool"
+    out = out_is_int ? Z3.IntVar("__impl_out", ctx) : Z3.BoolVar("__impl_out", ctx)
+    return ImplicationChecker(_CSatEnv(ctx, varmap, var_types, sf.name, free_names, out, out_is_int), solver)
+end
+
+"""
+    check_implication(ic, premises, conclusion) :: Symbol
+
+`:valid` if `premises ⇒ conclusion` holds for every assignment, `:invalid` if Z3 finds a
+counterexample, `:unknown` on timeout or an unsupported operator.
+"""
+function check_implication(ic::ImplicationChecker, premises::Vector{String}, conclusion::String)::Symbol
+    Z3.push(ic.solver)
+    try
+        for p in premises
+            Z3.add(ic.solver, _csat_to_z3(read_sexprs(p)[1], ic.env, :bool))
+        end
+        Z3.add(ic.solver, Z3.Not(_csat_to_z3(read_sexprs(conclusion)[1], ic.env, :bool)))
+        r = Z3.Libz3.Z3_solver_check(ic.env.ctx.ctx, ic.solver.solver)
+        return r == Z3.Libz3.Z3_L_FALSE ? :valid : r == Z3.Libz3.Z3_L_TRUE ? :invalid : :unknown
+    catch
+        return :unknown
+    finally
+        Z3.pop(ic.solver)
+    end
 end
