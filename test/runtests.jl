@@ -35,5 +35,6 @@ CEGIS.CEXGeneration.set_default_candidate_parser(CEGIS.CEXGeneration.SymbolicCan
     include("test_constraint_satisfaction.jl")
     include("test_constraint_satisfaction_solver.jl")
     include("test_sat_facts.jl")
+    include("test_recombination.jl")
     include("test_e2e_synthesis.jl")
 end
