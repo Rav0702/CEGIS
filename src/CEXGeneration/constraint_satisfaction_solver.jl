@@ -380,3 +380,27 @@ function check_implication(ic::ImplicationChecker, premises::Vector{String}, con
         Z3.pop(ic.solver)
     end
 end
+
+"""
+    check_implication_model(ic, premises, conclusion) -> (status, model)
+
+Like `check_implication`, but for `:invalid` also returns the violating assignment of the
+spec's free variables (a `name => value` dict, or `nothing` if it cannot be read).
+"""
+function check_implication_model(ic::ImplicationChecker, premises::Vector{String}, conclusion::String)
+    Z3.push(ic.solver)
+    try
+        for p in premises
+            Z3.add(ic.solver, _csat_to_z3(read_sexprs(p)[1], ic.env, :bool))
+        end
+        Z3.add(ic.solver, Z3.Not(_csat_to_z3(read_sexprs(conclusion)[1], ic.env, :bool)))
+        r = Z3.Libz3.Z3_solver_check(ic.env.ctx.ctx, ic.solver.solver)
+        r == Z3.Libz3.Z3_L_FALSE && return (:valid, nothing)
+        r == Z3.Libz3.Z3_L_TRUE && return (:invalid, _csat_model_inputs(ic.env, ic.solver))
+        return (:unknown, nothing)
+    catch
+        return (:unknown, nothing)
+    finally
+        Z3.pop(ic.solver)
+    end
+end

@@ -27,6 +27,7 @@ HerbSearch.@programiterator SeededCostBUIterator(
     program_to_outputs::Union{Nothing,Function} = nothing,
     seed_programs::Vector{RuleNode} = RuleNode[],
     seed_cost::Float64 = 1.0,
+    recombine::Any = nothing,
 ) <: AbstractCostBasedBottomUpIterator
 
 @doc """

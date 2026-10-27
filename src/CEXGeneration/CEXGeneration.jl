@@ -33,7 +33,7 @@ export Spec, SynthFun, FreeVar, parse_spec_from_file, generate_cex_query,
        ConstraintSatResult, generate_satisfaction_query, check_constraint_satisfaction,
        n_satisfied, all_satisfied, satisfied_indices, violated_indices,
        ConstraintSatSolver, check_constraints_masked,
-       ImplicationChecker, check_implication, substitute_synth_app
+       ImplicationChecker, check_implication, check_implication_model, substitute_synth_app
 
 using Z3
 

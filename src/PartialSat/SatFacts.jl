@@ -80,6 +80,8 @@ mutable struct FactScorer
     cache::Dict{RuleNode,PartialSatResult}
     witnesses::Vector{Dict{String,Any}}      # violating inputs, as returned in results
     witness_vals::Vector{Vector{Int}}        # the same, as values indexed like free_names
+    witness_ids::Vector{Int}                 # stable id per pool entry (for per-program caches)
+    next_witness_id::Int
     witness_keys::Set{Vector{Int}}
     constraint_sexprs::Vector{Any}
     compiled_constraints::Vector{Any}        # _CNode, or nothing if not evaluable
@@ -103,7 +105,7 @@ function FactScorer(spec::CEXGeneration.Spec, grammar::AbstractGrammar,
     fs = FactScorer(spec, grammar, css, start_type, use_lemmas, use_witnesses, max_witnesses,
                     Dict{Int,Vector{Vector{Vector{Int}}}}(), Dict{Int,Vector{Int}}(),
                     Dict{RuleNode,PartialSatResult}(), Dict{String,Any}[], Vector{Int}[],
-                    Set{Vector{Int}}(), sexprs,
+                    Int[], 1, Set{Vector{Int}}(), sexprs,
                     Any[_compile(c, var_index, sf.name) for c in sexprs], var_index,
                     sf.name, String[p for (p, _) in sf.params],
                     free_names, sf.sort != "Bool", FactStats())
@@ -336,13 +338,27 @@ _as_int(v::Bool) = v ? 1 : 0
 _as_int(v::Integer) = Int(v)
 _uses_out(n::_CNode) = n.op === OP_OUT || any(_uses_out, n.kids)
 
+"""Compiled evaluator for `program` (a start-type program), or `nothing` if not evaluable."""
+function _compile_program(fs::FactScorer, program::RuleNode)
+    body = try
+        first(values(candidate_exprs_from_rulenode(fs.spec, fs.grammar, program)))
+    catch
+        return nothing
+    end
+    body = _SF.substitute_params(body, fs.param_names, fs.free_names)
+    fs.out_is_int && (body = _SF._wrap_bool_to_int(body))
+    n = _compile(_SF.read_sexprs(body)[1], fs.var_index, fs.synth_name)
+    return (n === nothing || _uses_out(n)) ? nothing : n
+end
+
 function _add_witness!(fs::FactScorer, w::Dict{String,Any})
     vals = Int[_as_int(w[nm]) for nm in fs.free_names]
     vals in fs.witness_keys && return
     push!(fs.witnesses, w); push!(fs.witness_vals, vals); push!(fs.witness_keys, vals)
+    push!(fs.witness_ids, fs.next_witness_id); fs.next_witness_id += 1
     fs.stats.witnesses_added += 1
     if length(fs.witnesses) > fs.max_witnesses
-        popfirst!(fs.witnesses)
+        popfirst!(fs.witnesses); popfirst!(fs.witness_ids)
         delete!(fs.witness_keys, popfirst!(fs.witness_vals))
     end
 end

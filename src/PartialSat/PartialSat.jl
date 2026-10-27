@@ -51,6 +51,7 @@ const CHECK_TREE_PRUNED = Ref(0)    # programs rejected from the bank by a const
 
 export PartialSatResult, PartialSolutionBank, BankEntry,
        FactScorer, FactStats, score!,
+       RecombinationPolicy, RecombinationStats, GuardSynthStats, guard_completion!,
        evaluate_partial_satisfaction, candidate_exprs_from_rulenode,
        record!, building_blocks, complementary_cover, guided_partial_search,
        collect_satisfying, SeededCostBUIterator,
@@ -446,5 +447,11 @@ include("SeededBottomUp.jl")
 
 # Fact-reusing scorer: lemmas + stored counterexamples + cache, Z3 only for the rest.
 include("SatFacts.jl")
+
+# Idea B: steer ifelse recombination with the scorer's facts.
+include("Recombination.jl")
+
+# Idea D: guard synthesis for complementary pairs of building blocks.
+include("GuardSynthesis.jl")
 
 end # module PartialSat
