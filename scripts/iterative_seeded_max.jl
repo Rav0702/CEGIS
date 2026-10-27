@@ -230,6 +230,50 @@ function make_fact_scorer(spec, grammar, css, mode::Symbol)
     return fs
 end
 
+"""
+    make_recombination(scorer, recombine, guard_synth) -> (policy, guard_synthesizer)
+
+`RECOMBINE` = off | measure | prune | order (idea B, src/PartialSat/Recombination.jl) and
+`GUARD_SYNTH` = 0 | 1 (idea D, src/PartialSat/GuardSynthesis.jl). Both read the fact
+scorer's satisfied sets and counterexample pool, so both need SAT_FACTS other than off.
+"""
+function make_recombination(scorer, recombine::Symbol, guard_synth::Bool)
+    recombine in (:off, :measure, :prune, :order) ||
+        error("RECOMBINE must be off, measure, prune or order; got $recombine")
+    (recombine !== :off || guard_synth) && scorer === nothing &&
+        error("RECOMBINE/GUARD_SYNTH need the fact scorer: set SAT_FACTS (e.g. full)")
+    policy = recombine === :off ? nothing : PS.RecombinationPolicy(scorer, recombine)
+    policy === nothing || println("   recombination: $recombine " *
+        "($(length(policy.selection_rules)) ifelse rule(s) classified)")
+    gsynth = nothing
+    if guard_synth
+        gsynth = try
+            PS.GuardSynthesizer(scorer)
+        catch e
+            println("   guard synthesis: unavailable for this grammar ($(sprint(showerror, e)))")
+            nothing
+        end
+        gsynth === nothing || println("   guard synthesis: on ($(length(gsynth.guard_rules)) comparison rule(s))")
+    end
+    return policy, gsynth
+end
+
+"""Run one guard-completion phase and print what it did."""
+function run_guard_completion(gsynth, bank, budget, label)
+    before = PS.snapshot_stats(gsynth.stats)
+    t = @elapsed full = PS.guard_completion!(gsynth, bank; time_budget = budget,
+        max_blocks = _envi("GUARD_BLOCKS", 40), levels = _envi("GUARD_LEVELS", 8))
+    now = PS.snapshot_stats(gsynth.stats)
+    d(f) = getfield(now, f) - getfield(before, f)
+    println("   guard synthesis ($label): $(round(t, digits = 2))s, pairs=$(d(:pairs_tried)) " *
+            "joined=$(d(:found)) banked=$(d(:banked)) infeasible=$(d(:infeasible_examples) + d(:infeasible_z3)) " *
+            "failed=$(d(:failed)) z3=$(d(:z3_verifications))  best=$(bank.best === nothing ? "-" :
+            "$(bank.best.result.n_satisfied)/$(bank.best.result.n_total)")" *
+            (full === nothing ? "" : "  → FULL: $(full.expr)"))
+    flush(stdout)
+    return full
+end
+
 """Per-round Z3 usage, and how the fact scorer decided constraints (when enabled)."""
 function print_fact_stats(scorer, before, z3_checks, z3_time, round_wall)
     line = "   z3: $(z3_checks) per-constraint checks, $(round(z3_time, digits = 2))s of $(round(round_wall, digits = 1))s round"
@@ -252,7 +296,10 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
                     max_depth::Int, max_size::Int, max_cost::Float64, top_k::Int=20,
                     max_total_time::Float64=Inf, grammar=nothing,
                     initial_seeds::Vector{RuleNode}=RuleNode[],
-                    sat_facts::Symbol=Symbol(get(ENV, "SAT_FACTS", "off")))
+                    sat_facts::Symbol=Symbol(get(ENV, "SAT_FACTS", "off")),
+                    recombine::Symbol=Symbol(get(ENV, "RECOMBINE", "off")),
+                    guard_synth::Bool=get(ENV, "GUARD_SYNTH", "0") == "1",
+                    guard_time::Float64=_envf("GUARD_TIME", 30.0))
     spec = CEX.parse_spec_from_file(path)
     grammar = grammar === nothing ? CEGIS.build_grammar_from_spec(path) : grammar
 
@@ -300,11 +347,36 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
         error("EQUIV must be observational, constraint or both; got $equiv_mode")
     scorer = make_fact_scorer(spec, grammar, css, sat_facts)
     prog_outputs = make_program_to_signature(spec, grammar, css; mode = equiv_mode, scorer)
+    policy, gsynth = make_recombination(scorer, recombine, guard_synth)
     println("   bank equivalence: $equiv_mode" *
             (equiv_mode === :observational ? " (32 sampled inputs)" :
              " (satisfied-constraint subset, Z3-proved; guards stay behavioural)"))
     history = NamedTuple[]      # per-round best, for the end-of-problem report
     t0 = time()
+
+    # Shared exit for a full solution, whoever built it: verify it independently with the
+    # all-or-nothing counterexample query and report.
+    function finish(entry, r, solved_by)
+        exprs = PS.candidate_exprs_from_rulenode(spec, grammar, entry.program)
+        v = CEX.verify_query(CEX.generate_query(spec, exprs))
+        println("   independent full-spec verification: $(v.status == :unsat ? "PASS" : "FAIL ($(v.status))")")
+        print_history(basename(path), history)
+        return (; solved = v.status == :unsat, program = entry.expr, node = entry.program,
+                  bank, grammar, history, round = r, time = time() - t0, solved_by,
+                  recombination = policy === nothing ? nothing : PS.snapshot_stats(policy.stats),
+                  guards = gsynth === nothing ? nothing : PS.snapshot_stats(gsynth.stats))
+    end
+
+    # Idea D before any enumeration: score the start-type terminals, then try to join them.
+    if gsynth !== nothing
+        for (i, rule) in enumerate(grammar.rules)
+            (grammar.types[i] === :Expr && grammar.isterminal[i]) || continue
+            p = RuleNode(i)
+            PS.record!(bank, p, rulenode2expr(p, grammar), PS.score!(scorer, p))
+        end
+        full0 = run_guard_completion(gsynth, bank, guard_time, "before round 1")
+        full0 === nothing || return finish(full0, 0, :guard)
+    end
 
     for r in 1:rounds
         remaining = max_total_time - (time() - t0)
@@ -329,7 +401,7 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
         iterator = PS.SeededCostBUIterator(grammar, :Expr;
             max_depth, max_size, max_cost, current_costs = costs,
             program_to_outputs = prog_outputs,
-            seed_programs = seeds, seed_cost = 1.0)
+            seed_programs = seeds, seed_cost = 1.0, recombine = policy)
 
         reset_sig_counters!()
         # The same budget is handed to the search loop (checked between candidates) and
@@ -359,6 +431,7 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
         z3_checks = CEX.CSAT_CHECK_COUNT[] - z3_count0
         z3_time = CEX.CSAT_CHECK_TIME[] - z3_time0
         print_fact_stats(scorer, facts0, z3_checks, z3_time, round_wall)
+        policy === nothing || println("   recombination ($(policy.mode)): $(policy.stats)")
         kept = SIG_CALLS[] - SIG_DUPES[]
         pct = SIG_CALLS[] == 0 ? "n/a" : string(round(100 * SIG_DUPES[] / SIG_CALLS[], digits=1), "%")
         println("   equivalence gate ($equiv_mode): reached=$(SIG_CALLS[]) " *
@@ -397,14 +470,15 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
         end
         flush(stdout)
 
-        if res.full !== nothing
-            exprs = PS.candidate_exprs_from_rulenode(spec, grammar, res.full.program)
-            v = CEX.verify_query(CEX.generate_query(spec, exprs))
-            println("   independent full-spec verification: $(v.status == :unsat ? "PASS" : "FAIL ($(v.status))")")
-            print_history(basename(path), history)
-            return (; solved = v.status == :unsat, program = res.full.expr,
-                      node = res.full.program, bank, grammar, history,
-                      round = r, time = time() - t0)
+        res.full !== nothing && return finish(res.full, r, :search)
+
+        # Idea D after the round: join complementary blocks the round banked.
+        if gsynth !== nothing
+            budget = min(guard_time, max_total_time - (time() - t0))
+            if budget > 0
+                fullg = run_guard_completion(gsynth, bank, budget, "after round $r")
+                fullg === nothing || return finish(fullg, r, :guard)
+            end
         end
     end
     print_history(basename(path), history)
@@ -412,7 +486,9 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
               program = bank.best === nothing ? nothing : bank.best.expr,
               node = bank.best === nothing ? nothing : bank.best.program,
               bank, grammar, history,
-              round = rounds, time = time() - t0)
+              round = rounds, time = time() - t0, solved_by = :none,
+              recombination = policy === nothing ? nothing : PS.snapshot_stats(policy.stats),
+              guards = gsynth === nothing ? nothing : PS.snapshot_stats(gsynth.stats))
 end
 
 # Bounds sized to the nested-ifelse max_N solution: depth 2N-1, size s_N where
