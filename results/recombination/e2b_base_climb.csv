@@ -1,0 +1,16 @@
+family,n,equiv,sample,config,solved,solved_by,wall_s,rounds,enumerated,z3_checks,size,ite_combos,non_improving,pruned,reordered,guard_pairs,guard_found,guard_banked,guard_s
+max_split,3,constraint,literals,base,true,search,2.69,2,318,136,21,0,0,0,0,0,0,0,0.0
+max_split,4,constraint,literals,base,true,search,2.95,2,2056,961,26,0,0,0,0,0,0,0,0.0
+max_split,5,constraint,literals,base,true,search,6.94,3,22080,13326,56,0,0,0,0,0,0,0,0.0
+max_split,6,constraint,literals,base,true,search,21.0,3,40084,42369,96,0,0,0,0,0,0,0,0.0
+max_split,7,constraint,literals,base,true,search,27.53,4,46896,53906,206,0,0,0,0,0,0,0,0.0
+max_split,8,constraint,literals,base,false,none,43.12,4,65835,60149,126,0,0,0,0,0,0,0,0.0
+max_split,9,constraint,literals,base,false,none,47.44,4,69516,58871,166,0,0,0,0,0,0,0,0.0
+max_witness,3,constraint,literals,base,true,search,2.83,2,769,579,21,0,0,0,0,0,0,0,0.0
+max_witness,4,constraint,literals,base,true,search,6.35,3,20475,12675,46,0,0,0,0,0,0,0,0.0
+max_witness,5,constraint,literals,base,true,search,9.03,3,22865,11913,66,0,0,0,0,0,0,0,0.0
+max_witness,6,constraint,literals,base,true,search,35.89,4,48835,51372,176,0,0,0,0,0,0,0,0.0
+max_witness,7,constraint,literals,base,true,search,33.63,4,46035,66681,96,0,0,0,0,0,0,0,0.0
+max_witness,8,constraint,literals,base,true,search,49.38,4,47476,78050,326,0,0,0,0,0,0,0,0.0
+max_witness,9,constraint,literals,base,false,none,97.45,4,69516,101704,126,0,0,0,0,0,0,0,0.0
+max_witness,10,constraint,literals,base,false,none,68.05,4,74053,73454,146,0,0,0,0,0,0,0,0.0
