@@ -1,0 +1,29 @@
+[run 1] piecewise4                   EQ0  solved        4.2s enum=6756      z3=26969    size=26  seeds=4/6
+[run 1] piecewise5                   EQ0  solved       12.4s enum=32944     z3=153676   size=36  seeds=4/20
+[run 1] piecewise6                   EQ0  solved       19.7s enum=45521     z3=260659   size=51  seeds=4/20
+[run 1] piecewise7                   EQ0  solved       62.2s enum=119734    z3=594371   size=61  seeds=1/21
+[ Info: EGraphPruning: saturating 162 terms (94 patterns, 34 probes)
+[ Info: EGraphPruning: rejected Forbidden(a + 1) — would prune its own canonical 1 + a
+[ Info: EGraphPruning: rejected Forbidden(a < a) — would prune its own canonical 0 < 0
+[ Info: EGraphPruning: rejected Forbidden(a <= a) — would prune its own canonical 0 <= 0
+[ Info: EGraphPruning: rejected Forbidden(a == 0) — would prune its own canonical 0 == a
+[ Info: EGraphPruning: rejected Forbidden(a == 1) — would prune its own canonical 1 == a
+[ Info: EGraphPruning: saturating 162 terms (94 patterns, 34 probes)
+[ Info: EGraphPruning: rejected Forbidden(a + 1) — would prune its own canonical 1 + a
+[ Info: EGraphPruning: rejected Forbidden(a < a) — would prune its own canonical 0 < 0
+[ Info: EGraphPruning: rejected Forbidden(a <= a) — would prune its own canonical 0 <= 0
+[ Info: EGraphPruning: rejected Forbidden(a == 0) — would prune its own canonical 0 == a
+[ Info: EGraphPruning: rejected Forbidden(a == 1) — would prune its own canonical 1 == a
+[ Info: EGraphPruning: saturating 366 terms (334 patterns, 16 probes)
+[ Info: EGraphPruning: rejected Forbidden(a < a) — would prune its own canonical 10 < 10
+[ Info: EGraphPruning: rejected Forbidden(a <= a) — would prune its own canonical 10 <= 10
+[ Info: EGraphPruning: saturating 452 terms (420 patterns, 16 probes)
+[ Info: EGraphPruning: rejected Forbidden(a < a) — would prune its own canonical 10 < 10
+[ Info: EGraphPruning: rejected Forbidden(a <= a) — would prune its own canonical 10 <= 10
+[ Info: EGraphPruning: saturating 654 terms (622 patterns, 16 probes)
+[ Info: EGraphPruning: rejected Forbidden(a < a) — would prune its own canonical 10 < 10
+[ Info: EGraphPruning: rejected Forbidden(a <= a) — would prune its own canonical 10 <= 10
+[ Info: EGraphPruning: saturating 896 terms (864 patterns, 16 probes)
+[ Info: EGraphPruning: rejected Forbidden(a < a) — would prune its own canonical 10 < 10
+[ Info: EGraphPruning: rejected Forbidden(a <= a) — would prune its own canonical 10 <= 10
+worker: all tasks done

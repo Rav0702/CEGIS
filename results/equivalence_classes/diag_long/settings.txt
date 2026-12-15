@@ -1,0 +1,2 @@
+{'runs': 1, 'shards': 3, 'problem_time': 600.0, 'round_enum': 20000, 'max_cost': 6.0, 'clia_array_cost': 6.0, 'hard_cap': 700.0, 'n_ranges': 'clia_max=5-6,clia_array_sum_15=5-5,max_witness=7-7', 'out': 'results/equivalence_classes/diag_long', 'e2_families': 'clia_max,clia_array_sum_15,max_witness', 'e2_configs': 'EQ1,EQ1sm,EQ1vsm,EQ4', 'e3_families': 'conj:clia_max,conj:clia_array_search,conj:clia_array_sum_5,conj:piecewise,conj:piecewise_linear,conj:formal', 'e3_configs': ''}
+hard_cap=700.0

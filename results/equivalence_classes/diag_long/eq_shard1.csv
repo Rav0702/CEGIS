@@ -1,0 +1,6 @@
+run,family,n,problem,config,relation,reached,merged,merge_rate,n_inputs,exhausted_rounds,spec_derived,spec_regions,spec_boundaries,spec_ties,spec_time,n_pairs,class_policy,n_extra,n_smaller,obs_seed,v_checks,v_equiv,v_distinct,v_unknown,v_time,sig_time
+1,clia_max,5,clia_max5,EQ1sm,observational,354584,275629,0.7773,32,1,,,,,,200,smallest,16694,16694,1234,,,,,,110.94
+1,clia_max,6,clia_max6,EQ1sm,observational,458561,334963,0.7305,32,1,,,,,,200,smallest,23029,23029,1234,,,,,,155.37
+1,clia_array_sum_15,5,clia_array_sum_15_5,EQ1,observational,647188,436089,0.6738,32,1,,,,,,200,discard,0,0,1234,,,,,,242.14
+1,clia_array_sum_15,5,clia_array_sum_15_5,EQ4,spec,844954,536824,0.6353,32,2,32,5,26,1,0.122,200,discard,0,0,1234,,,,,,345.32
+1,max_witness,7,max_witness7,EQ1vsm,observational,48665,7965,0.1637,32,1,,,,,,200,verified+smallest,11977,1998,1234,29013.0,9963.0,19050.0,0.0,9.19,18.32

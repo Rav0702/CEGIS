@@ -1,0 +1,5 @@
+run,family,n,problem,config,relation,reached,merged,merge_rate,n_inputs,exhausted_rounds,spec_derived,spec_regions,spec_boundaries,spec_ties,spec_time,n_pairs
+1,piecewise,4,piecewise4,EQ0,none,7246,0,0.0,0,1,,,,,,0
+1,piecewise,5,piecewise5,EQ0,none,35438,0,0.0,0,1,,,,,,0
+1,piecewise,6,piecewise6,EQ0,none,48948,0,0.0,0,0,,,,,,0
+1,piecewise,7,piecewise7,EQ0,none,129350,0,0.0,0,0,,,,,,0

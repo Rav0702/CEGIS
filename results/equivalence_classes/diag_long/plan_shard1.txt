@@ -1,0 +1,4 @@
+1 clia_max EQ1sm
+1 clia_array_sum_15 EQ1
+1 clia_array_sum_15 EQ4
+1 max_witness EQ1vsm

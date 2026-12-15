@@ -1,0 +1,16 @@
+run,family,n,problem,config,relation,reached,merged,merge_rate,n_inputs,exhausted_rounds,spec_derived,spec_regions,spec_boundaries,spec_ties,spec_time,n_pairs
+1,piecewise,4,piecewise4,EQ1,observational,144816,140657,0.9713,32,3,,,,,,200
+1,piecewise,5,piecewise5,EQ1,observational,253780,244162,0.9621,32,2,,,,,,200
+1,piecewise,6,piecewise6,EQ1,observational,479369,459047,0.9576,32,2,,,,,,200
+1,piecewise,7,piecewise7,EQ1,observational,409182,315553,0.7712,32,1,,,,,,200
+1,piecewise_linear,3,piecewise_linear3,EQ1,observational,40170,31891,0.7939,32,1,,,,,,200
+1,piecewise_linear,4,piecewise_linear4,EQ1,observational,149567,128132,0.8567,32,0,,,,,,200
+1,piecewise_linear,5,piecewise_linear5,EQ1,observational,349146,312032,0.8937,32,0,,,,,,200
+1,piecewise_linear,6,piecewise_linear6,EQ1,observational,275797,250553,0.9085,32,0,,,,,,200
+1,clia_max,4,clia_max4,EQ1,observational,68566,44884,0.6546,32,0,,,,,,200
+1,clia_max,5,clia_max5,EQ1,observational,133029,96290,0.7238,32,0,,,,,,200
+1,max_witness,6,max_witness6,EQ1,observational,86471,41076,0.475,32,1,,,,,,200
+1,max_witness,7,max_witness7,EQ1,observational,91898,36669,0.399,32,1,,,,,,200
+1,max_witness,8,max_witness8,EQ1,observational,154232,68440,0.4437,32,1,,,,,,200
+1,clia_array_sum_15,4,clia_array_sum_15_4,EQ1,observational,247088,170470,0.6899,32,0,,,,,,200
+1,clia_array_sum_15,5,clia_array_sum_15_5,EQ1,observational,248245,191144,0.77,32,0,,,,,,200

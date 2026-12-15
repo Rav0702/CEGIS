@@ -1,0 +1,17 @@
+run,family,n,problem,config,relation,reached,merged,merge_rate,n_inputs,exhausted_rounds,spec_derived,spec_regions,spec_boundaries,spec_ties,spec_time,n_pairs
+1,piecewise,4,piecewise4,EQ0,none,218032,0,0.0,0,1,,,,,,0
+1,piecewise,5,piecewise5,EQ0,none,418489,0,0.0,0,1,,,,,,0
+1,piecewise,6,piecewise6,EQ0,none,59166,0,0.0,0,0,,,,,,0
+1,piecewise,7,piecewise7,EQ0,none,96391,0,0.0,0,0,,,,,,0
+1,piecewise,8,piecewise8,EQ0,none,430145,0,0.0,0,0,,,,,,0
+1,piecewise_linear,3,piecewise_linear3,EQ0,none,668061,0,0.0,0,0,,,,,,0
+1,piecewise_linear,4,piecewise_linear4,EQ0,none,397393,0,0.0,0,0,,,,,,0
+1,piecewise_linear,5,piecewise_linear5,EQ0,none,574184,0,0.0,0,0,,,,,,0
+1,clia_max,4,clia_max4,EQ0,none,144045,0,0.0,0,0,,,,,,0
+1,clia_max,5,clia_max5,EQ0,none,275293,0,0.0,0,0,,,,,,0
+1,max_witness,6,max_witness6,EQ0,none,99819,0,0.0,0,1,,,,,,0
+1,max_witness,7,max_witness7,EQ0,none,165233,0,0.0,0,1,,,,,,0
+1,max_witness,8,max_witness8,EQ0,none,286354,0,0.0,0,1,,,,,,0
+1,clia_array_sum_15,4,clia_array_sum_15_4,EQ0,none,340610,0,0.0,0,0,,,,,,0
+1,clia_array_sum_15,5,clia_array_sum_15_5,EQ0,none,231891,0,0.0,0,0,,,,,,0
+1,clia_array_sum_15,6,clia_array_sum_15_6,EQ0,none,153570,0,0.0,0,0,,,,,,0

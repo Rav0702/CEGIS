@@ -1,0 +1,5 @@
+1 piecewise EQ1
+1 piecewise_linear EQ1
+1 clia_max EQ1
+1 max_witness EQ1
+1 clia_array_sum_15 EQ1

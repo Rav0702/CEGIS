@@ -1,0 +1,5 @@
+run,family,n,problem,config,relation,reached,merged,merge_rate,n_inputs,exhausted_rounds,spec_derived,spec_regions,spec_boundaries,spec_ties,spec_time,n_pairs
+1,piecewise,4,piecewise4,EQ1,observational,4811,3186,0.6622,32,1,,,,,,200
+1,piecewise,5,piecewise5,EQ1,observational,33015,24349,0.7375,32,2,,,,,,200
+1,piecewise,6,piecewise6,EQ1,observational,100501,66537,0.6621,32,2,,,,,,200
+1,piecewise,7,piecewise7,EQ1,observational,169726,93964,0.5536,32,2,,,,,,200

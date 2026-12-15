@@ -1,0 +1,4 @@
+1 max_witness EQ1all
+1 linear EQ1all
+1 clia_max EQ1all
+1 clia_array_sum_15 EQ1all
