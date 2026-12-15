@@ -17,6 +17,7 @@
 #   julia --project scripts/benchmark_recombination.jl --configs base,bprune,border \
 #         --problems max:split:4-7,piecewise:3-7 --round-enum 20000 --rounds 4 \
 #         --problem-time 300 --csv results/recombination/b_fixed.csv
+#   julia --project scripts/benchmark_recombination.jl --configs base,d --problems micro:abs_value.easy+sign_function.hard
 #   julia --project scripts/benchmark_recombination.jl --configs base,d --climb \
 #         --problems max:split:3-16 --problem-time 120 --csv results/recombination/d_climb.csv
 #
@@ -48,13 +49,17 @@ function parse_ranges(s::AbstractString, default_equiv::AbstractString)
         equiv = length(bits) >= 2 ? String(bits[2]) : String(default_equiv)
         sample = length(bits) >= 3 ? String(bits[3]) : "literals"
         parts = split(item, ":")
-        if parts[1] == "formal"
-            # formal:<name>[+<name>...] — single problems from benchmarks/formal/, on the
-            # default LIA grammar, with generous fixed bounds.
+        if parts[1] in ("formal", "micro")
+            # formal:<name>[+<name>...] — single problems from benchmarks/formal/<name>.sl;
+            # micro:<dir>.<level>[+...] — benchmarks/micro/<dir>/<level>.sl. Both on the
+            # default LIA grammar unless the file declares one, with generous fixed bounds.
             for name in split(parts[2], "+")
-                fpath = joinpath(CEGIS_ROOT, "benchmarks", "formal", "$name.sl")
-                fam = Family("formal_$name", 0:0, (n, t, g) -> fpath, n -> 12, n -> 6)
-                push!(out, ("formal_$name", fam, "", 0:0, equiv, sample))
+                fpath = parts[1] == "formal" ?
+                    joinpath(CEGIS_ROOT, "benchmarks", "formal", "$name.sl") :
+                    joinpath(CEGIS_ROOT, "benchmarks", "micro", replace(name, "." => "/") * ".sl")
+                label = "$(parts[1])_$name"
+                fam = Family(label, 0:0, (n, t, g) -> fpath, n -> 12, n -> 6)
+                push!(out, (label, fam, "", 0:0, equiv, sample))
             end
             continue
         end
@@ -143,7 +148,19 @@ function main(args)
             ENV["SAMPLE_MODE"] = sample
             failures = 0
             for n in range
-                run = run_one(fam, gran, n, CONFIGS[cname], opts)
+                run = try
+                    run_one(fam, gran, n, CONFIGS[cname], opts)
+                catch e
+                    # e.g. a spec outside the warm solver's scope, such as (f 0)
+                    msg = first(split(sprint(showerror, e), "\n"))
+                    @printf("  %-14s n=%-3d %-9s ERROR %s\n", label, n, cname, msg)
+                    println(io, join([label, n, get(ENV, "EQUIV", ""), get(ENV, "SAMPLE_MODE", ""),
+                                      cname, false, :error], ","))
+                    flush(io); flush(stdout)
+                    failures += 1
+                    opts.climb && failures >= 2 && break
+                    continue
+                end
                 println(io, csv_line(label, n, cname, run)); flush(io)
                 r = run.r
                 @printf("  %-14s n=%-3d %-9s solved=%-5s by=%-7s wall=%7.2fs rounds=%d\n",

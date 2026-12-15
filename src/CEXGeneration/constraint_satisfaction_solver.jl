@@ -129,6 +129,7 @@ mutable struct ConstraintSatSolver
     assume_lits::Vector{Z3.Expr}
     constraints::Vector{String}
     param_names::Vector{String}
+    spec::Spec                      # for the subprocess fallback on nonlinear candidates
 end
 
 """
@@ -189,18 +190,79 @@ function ConstraintSatSolver(spec::Spec; timeout_ms::Integer = CSAT_TIMEOUT_MS[]
     end
 
     param_names = String[pname for (pname, _) in sf.params]
-    return ConstraintSatSolver(env, solver, assume_lits, copy(spec.constraints), param_names)
+    return ConstraintSatSolver(env, solver, assume_lits, copy(spec.constraints), param_names, spec)
 end
 
 """Build the candidate body (params renamed to free vars, Bool→Int wrapped) as Z3.Expr."""
 function _csat_build_candidate(css::ConstraintSatSolver, candidate_exprs::Dict{String,String})::Z3.Expr
     body = get(candidate_exprs, css.env.synth_name, nothing)
     body === nothing && error("ConstraintSatSolver: no candidate for $(css.env.synth_name)")
-    b = substitute_params(body, css.param_names, css.env.free_names)
+    b = params_to_free_vars(body, css.param_names, css.env.free_names)
     if css.env.out_is_int && _looks_like_bool(b)
         b = _wrap_bool_to_int(b)
     end
     _csat_to_z3(read_sexprs(b)[1], css.env, css.env.out_is_int ? :int : :bool)
+end
+
+"""
+Nonlinear candidates (a product of two variable-dependent terms) are never handed to the
+in-process solver: Z3 4.16's nonlinear solver can abort the whole process on such queries
+(an assertion in `nlsat_solver.cpp`), which an in-process solver cannot survive — it ended
+benchmark workers on CLIA `array_sum` and micro problems. They are checked instead by a z3
+subprocess (same universal per-constraint semantics, `CSAT_TIMEOUT_MS` per process), where
+a crash only turns that one query into `:unknown`. With `CSAT_LINEAR_ONLY` (env
+`CEGIS_CSAT_LINEAR_ONLY=1`) they are not checked at all and come back `:unknown`.
+"""
+const CSAT_LINEAR_ONLY = Ref(get(ENV, "CEGIS_CSAT_LINEAR_ONLY", "0") == "1")
+
+"""Per-constraint checks answered by the subprocess fallback (nonlinear candidates)."""
+const CSAT_SUBPROCESS_COUNT = Ref(0)
+
+function _csat_is_nonlinear(css::ConstraintSatSolver, candidate_exprs::Dict{String,String})::Bool
+    body = get(candidate_exprs, css.env.synth_name, nothing)
+    body === nothing && return false
+    occursin('*', body) || return false
+    b = params_to_free_vars(body, css.param_names, css.env.free_names)
+    return try
+        _csat_nonlinear(read_sexprs(b)[1], css.env.varmap)
+    catch
+        false
+    end
+end
+
+function _csat_subprocess_status(css::ConstraintSatSolver, candidate_exprs::Dict{String,String},
+                                 mask::AbstractVector{Bool})::Vector{Symbol}
+    n = length(css.constraints)
+    status = fill(:skipped, n)
+    out = try
+        first(_z3_exec(generate_satisfaction_query(css.spec, candidate_exprs);
+                       timeout_s = max(1, cld(CSAT_TIMEOUT_MS[], 1000))))
+    catch
+        ""
+    end
+    parsed = try
+        _parse_satisfaction_output(out, n)
+    catch
+        fill(:unknown, n)
+    end
+    for i in 1:n
+        mask[i] && (status[i] = parsed[i])
+    end
+    CSAT_SUBPROCESS_COUNT[] += count(mask)
+    CSAT_CHECK_COUNT[] += count(mask)
+    return status
+end
+
+_csat_has_var(s, vars) = s isa AbstractString ? haskey(vars, s) : any(a -> _csat_has_var(a, vars), s)
+
+"""True if `s` contains `(* a b …)` with at least two variable-dependent factors."""
+function _csat_nonlinear(s, vars)::Bool
+    s isa AbstractString && return false
+    isempty(s) && return false
+    if s[1] == "*" && count(a -> _csat_has_var(a, vars), s[2:end]) >= 2
+        return true
+    end
+    return any(a -> _csat_nonlinear(a, vars), s[2:end])
 end
 
 """
@@ -253,6 +315,16 @@ function check_constraints_masked(css::ConstraintSatSolver, candidate_exprs::Dic
     status = fill(:skipped, n)
     models = Vector{Union{Nothing,Dict{String,Any}}}(nothing, n)
     any(mask) || return (status, models)
+
+    if _csat_is_nonlinear(css, candidate_exprs)
+        if CSAT_LINEAR_ONLY[]
+            for i in 1:n
+                mask[i] && (status[i] = :unknown)
+            end
+            return (status, models)
+        end
+        return (_csat_subprocess_status(css, candidate_exprs, mask), models)
+    end
 
     cand = try
         _csat_build_candidate(css, candidate_exprs)

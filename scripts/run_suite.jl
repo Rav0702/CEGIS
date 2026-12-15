@@ -87,6 +87,22 @@ const FAMILIES = Dict{String,Family}(
         (n, tier, gran) -> joinpath(CEGIS_ROOT, "benchmarks", "max_n", gran, tier, "max$n.sl"),
         solution_size,
         n -> 2n + 3),
+    # Guard-synthesis stress families, emitted at tier d1 only (they need + and -).
+    # ite chain of length N-1, 9 nodes per branch plus the final literal.
+    "array_sum" => Family("array_sum", 2:8,
+        (n, _, _) -> joinpath(CEGIS_ROOT, "benchmarks", "array_sum_n", "d1", "array_sum$n.sl"),
+        n -> 9(n - 1) + 1,
+        n -> n + 4),
+    # ite chain of length N-1 over x with leaves x + c_i.
+    "piecewise_linear" => Family("piecewise_linear", 2:8,
+        (n, _, _) -> joinpath(CEGIS_ROOT, "benchmarks", "piecewise_linear_n", "d1", "piecewise_linear$n.sl"),
+        n -> 7(n - 1) + 3,
+        n -> n + 4),
+    # A left-nested chain of N-1 additions and subtractions; no ite.
+    "linear" => Family("linear", 2:6,
+        (n, _, _) -> joinpath(CEGIS_ROOT, "benchmarks", "linear_n", "d1", "linear$n.sl"),
+        n -> 2n - 1,
+        n -> n + 1),
 )
 
 # ─────────────────────────────────────────────────────────────────────────────

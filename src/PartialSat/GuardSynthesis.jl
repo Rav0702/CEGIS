@@ -103,7 +103,7 @@ end
 """SMT term of a start-type program, in free-variable names."""
 function _term(fs::FactScorer, p::RuleNode)::String
     body = first(values(candidate_exprs_from_rulenode(fs.spec, fs.grammar, p)))
-    body = _SF.substitute_params(body, fs.param_names, fs.free_names)
+    body = _SF.params_to_free_vars(body, fs.param_names, fs.free_names)
     return fs.out_is_int ? _SF._wrap_bool_to_int(body) : body
 end
 
@@ -163,7 +163,7 @@ function _compile_guard(gs::GuardSynthesizer, gnode::RuleNode)
     catch
         return nothing
     end
-    s = _SF.substitute_params(s, fs.param_names, fs.free_names)
+    s = _SF.params_to_free_vars(s, fs.param_names, fs.free_names)
     return (s, _compile(_SF.read_sexprs(s)[1], fs.var_index, fs.synth_name))
 end
 

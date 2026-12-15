@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""Summarise the RQ3 follow-up: what happens to a merged program (thesis RQ3).
+
+Configurations (scripts/benchmark_guidance.jl):
+  host P (seeded):  EQ0 (no merging); EQ1 (random sample, seed 1234) and EQ1s2, EQ1s3 (other
+                    samples); EQ4 (spec-derived); each of EQ1/EQ4 with class policy
+                    keep-3 (EQ1k3, EQ4k3), keep smallest (EQ1sm, EQ4sm; EQ1sms2/3 on the other
+                    samples), Z3-verified merging (EQ1v, EQ4v) and both (EQ1vsm)
+  host U (unseeded, RQ2's U): U0 (no merging), U1 (random sample), U1k3 (keep-3), U1sm
+Run 1 only: the configurations are deterministic. Writes <dir>/summary.md.
+
+--override DIR: rows of every configuration found in DIR replace that configuration's rows
+in --dir (used for the verified configurations, rerun after the Z3 error-handler fix).
+
+Usage: python3 scripts/summarise_equivalence_classes.py [--dir results/equivalence_classes]
+           [--override results/equivalence_classes/verified_rerun]
+"""
+import argparse, glob, os, sys
+from collections import defaultdict
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from summarise_guidance import binom_two_sided, gmean, fmt, table, FAMILY_ORDER, SINGLE  # noqa: E402
+from summarise_equivalence import read  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIGS = ["EQ0", "EQ1", "EQ1s2", "EQ1s3", "EQ1k3", "EQ1sm", "EQ1sms2", "EQ1sms3", "EQ1v", "EQ1vsm",
+           "EQ4", "EQ4k3", "EQ4sm", "EQ4v", "U0", "U1", "U1k3", "U1sm"]
+NAMES = {"EQ0": "P, no merging", "EQ1": "P, sample, discard", "EQ1s2": "P, sample #2, discard",
+         "EQ1s3": "P, sample #3, discard", "EQ1k3": "P, sample, keep 3", "EQ1v": "P, sample, verified", "EQ1sm": "P, sample, keep smallest",
+         "EQ1vsm": "P, sample, verified + keep smallest", "EQ4sm": "P, spec, keep smallest",
+         "EQ1sms2": "P, sample #2, keep smallest", "EQ1sms3": "P, sample #3, keep smallest",
+         "U1sm": "U, sample, keep smallest",
+         "EQ4": "P, spec, discard", "EQ4k3": "P, spec, keep 3", "EQ4v": "P, spec, verified",
+         "U0": "U, no merging", "U1": "U, sample, discard", "U1k3": "U, sample, keep 3"}
+PAIRS = [("EQ1", "EQ0", "sample merging vs none (P)"),
+         ("EQ1k3", "EQ0", "keep 3 vs none (P)"),
+         ("EQ1v", "EQ0", "verified vs none (P)"),
+         ("EQ1k3", "EQ1", "keep 3 vs discard (sample)"),
+         ("EQ1v", "EQ1", "verified vs discard (sample)"),
+         ("EQ1v", "EQ1k3", "verified vs keep 3 (sample)"),
+         ("EQ1sm", "EQ1", "keep smallest vs discard (sample): oversized representatives"),
+         ("EQ1vsm", "EQ1v", "add keep smallest to verified"),
+         ("EQ1vsm", "EQ1sm", "add verification to keep smallest: false merges"),
+         ("EQ1sm", "EQ0", "keep smallest vs none (P)"),
+         ("EQ1vsm", "EQ0", "verified + smallest vs none (P): merging without both defects"),
+         ("EQ4sm", "EQ4", "keep smallest vs discard (spec)"),
+         ("EQ4sm", "EQ0", "spec keep smallest vs none (P)"),
+         ("EQ4k3", "EQ4", "keep 3 vs discard (spec)"),
+         ("EQ4v", "EQ4", "verified vs discard (spec)"),
+         ("EQ4k3", "EQ0", "spec keep 3 vs none (P)"),
+         ("EQ4v", "EQ0", "spec verified vs none (P)"),
+         ("U1", "U0", "sample merging vs none (U)"),
+         ("U1k3", "U0", "keep 3 vs none (U)"),
+         ("U1k3", "U1", "keep 3 vs discard (U)"),
+         ("U1sm", "U0", "keep smallest vs none (U)"),
+         ("U1sm", "U1", "keep smallest vs discard (U)")]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dir", default=os.path.join(ROOT, "results", "equivalence_classes"))
+    ap.add_argument("--override", default=None)
+    a = ap.parse_args()
+    rows = [r for r in read(os.path.join(a.dir, "rows_shard*.csv")) if r["run"] == "1"]
+    eqrows = [r for r in read(os.path.join(a.dir, "eq_shard*.csv")) if r["run"] == "1"]
+    if a.override:
+        orows = [r for r in read(os.path.join(a.override, "rows_shard*.csv")) if r["run"] == "1"]
+        oeq = [r for r in read(os.path.join(a.override, "eq_shard*.csv")) if r["run"] == "1"]
+        oc = {r["config"] for r in orows}
+        rows = [r for r in rows if r["config"] not in oc] + orows
+        eqrows = [r for r in eqrows if r["config"] not in oc] + oeq
+    eqs = {(r["problem"], r["config"]): r for r in eqrows}
+    R = {(r["problem"], r["config"]): r for r in rows}
+    configs = [c for c in CONFIGS if any(k[1] == c for k in R)]
+    fam = {r["problem"]: r["family"] for r in rows}
+    num = {r["problem"]: int(r["n"]) for r in rows}
+    S = {c: {p for (p, k), r in R.items() if k == c and r["solved"] == "true"} for c in configs}
+    out = ["# RQ3 follow-up: what happens to a merged program", "",
+           *([f"Configurations {', '.join(sorted(oc))} from `{os.path.relpath(a.override, ROOT)}` (rerun).", ""]
+             if a.override else []),
+           f"Rows: {len(rows)} (run 1). " + "; ".join(f"{c} = {NAMES[c]}" for c in configs) + ".",
+           "Generated by `scripts/summarise_equivalence_classes.py`.", ""]
+
+    out += ["## Problems solved", "",
+            table(["config", "meaning", "solved", "killed/crash/error"],
+                  [[c, NAMES[c], len(S[c]),
+                    sum(1 for (p, k), r in R.items() if k == c and r["status"] in ("killed", "crash", "error"))]
+                   for c in configs]), ""]
+
+    fams = [f for f in FAMILY_ORDER if f in set(fam.values())]
+    body = []
+    for f in fams:
+        ps = [p for p in fam if fam[p] == f]
+        row = [f]
+        for c in configs:
+            s = [p for p in ps if p in S[c]]
+            if f in SINGLE:
+                row.append(f"{len(s)}/{sum(1 for p in ps if (p, c) in R)}")
+            else:
+                row.append(max((num[p] for p in s), default=0))
+        body.append(row)
+    out += ["## Highest case solved per family", "",
+            "Climbing families: largest n solved; formal / micro: solved out of run.", "",
+            table(["family"] + configs, body), ""]
+
+    body = []
+    for x, y, q in PAIRS:
+        if x not in S or y not in S:
+            continue
+        ox, oy, both = sorted(S[x] - S[y]), sorted(S[y] - S[x]), S[x] & S[y]
+        body.append([f"{x} vs {y}", q, len(ox), len(oy), len(both),
+                     fmt(binom_two_sided(len(ox), len(ox) + len(oy)), 3),
+                     ", ".join(ox) or "–", ", ".join(oy) or "–"])
+    out += ["## Pairwise (exact two-sided sign test on the discordant problems)", "",
+            table(["pair", "question", "only A", "only B", "both", "p", "solved only by A", "solved only by B"], body), ""]
+
+    for trio, title in ((("EQ1", "EQ1s2", "EQ1s3"), "EQ1 (discard)"), (("EQ1sm", "EQ1sms2", "EQ1sms3"), "EQ1 keep smallest")):
+      seeds = [c for c in trio if c in S]
+      if len(seeds) > 1:
+        allp = set().union(*(S[c] for c in seeds))
+        unstable = sorted(p for p in allp if not all(p in S[c] for c in seeds))
+        out += [f"## {title} under three random samples", "",
+                table(["sample", "solved"], [[c, len(S[c])] for c in seeds]), "",
+                f"Solved under some samples but not all: {', '.join(f'{p} ({sum(p in S[c] for c in seeds)}/{len(seeds)})' for p in unstable) or '–'}.", ""]
+
+    body = []
+    for x, y, q in PAIRS:
+        if x not in S or y not in S:
+            continue
+        both = sorted(S[x] & S[y])
+        ratio = lambda col: gmean([float(R[(p, x)][col]) / float(R[(p, y)][col])
+                                   for p in both if float(R[(p, y)][col]) > 0 and float(R[(p, x)][col]) > 0])
+        reach = gmean([int(eqs[(p, x)]["reached"]) / int(eqs[(p, y)]["reached"]) for p in both
+                       if (p, x) in eqs and (p, y) in eqs and int(eqs[(p, y)]["reached"]) > 0
+                       and int(eqs[(p, x)]["reached"]) > 0])
+        body.append([f"{x} / {y}", len(both), fmt(ratio("wall_s"), 2), fmt(ratio("enumerations"), 2),
+                     fmt(reach, 2), fmt(ratio("size"), 2)])
+    out += ["## Cost on problems both solve", "",
+            "Geometric mean of A / B (< 1: A cheaper).", "",
+            table(["pair", "problems", "wall time", "programs scored", "reached the gate", "solution size"], body), ""]
+
+    body = []
+    for c in configs:
+        es = [eqs[(p, k)] for (p, k) in eqs if k == c]
+        if not es:
+            continue
+        reached = sum(int(e["reached"]) for e in es)
+        merged = sum(int(e["merged"]) for e in es)
+        extra = sum(int(float(e["n_extra"] or 0)) for e in es)
+        row = [c, len(es), f"{reached:,}", fmt(merged / reached if reached else float("nan"), 3), f"{extra:,}"]
+        vs = [e for e in es if e.get("v_checks")]
+        if vs:
+            ch = sum(int(float(e["v_checks"])) for e in vs)
+            eqv = sum(int(float(e["v_equiv"])) for e in vs)
+            unk = sum(int(float(e["v_unknown"])) for e in vs)
+            vt = sum(float(e["v_time"]) for e in vs)
+            wall = sum(float(R[(e["problem"], c)]["wall_s"]) for e in vs if (e["problem"], c) in R)
+            row += [f"{ch:,}", fmt(eqv / ch if ch else float("nan"), 3), f"{unk:,}", fmt(vt / wall if wall else float("nan"), 3)]
+        else:
+            row += ["", "", "", ""]
+        body.append(row)
+    out += ["## The gate", "",
+            "`merged`: fraction of programs reaching the gate that were discarded. `kept extra`: programs "
+            "kept although their signature was already in the bank (keep 3: members 2–3; verified: proved "
+            "different). Verified: Z3 checks, the fraction proving the pair equivalent, unknowns (kept), "
+            "and the share of wall time spent in Z3 checks.", "",
+            table(["config", "problems", "reached", "merged", "kept extra", "Z3 checks", "equivalent",
+                   "unknown", "Z3 share of time"], body), ""]
+
+    if "EQ0" in S and "EQ1" in S:
+        lost = sorted(S["EQ0"] - S["EQ1"], key=lambda p: (fam[p], num[p]))
+        body = [[p] + [("✓" if p in S[c] else ("·" if (p, c) in R else "")) for c in configs if c.startswith("EQ")]
+                for p in lost]
+        out += ["## Problems EQ0 solves and EQ1 loses: which policy recovers them", "",
+                "✓ solved, · run but unsolved, blank: not run (climb stopped). Recovered by verified "
+                "merging ⇒ the loss was a false merge; by keep 3 ⇒ discarding was the problem "
+                "(false merge or oversized representative); by keep smallest ⇒ oversized representative; "
+                "by verified + smallest only ⇒ both.", "",
+                table(["problem"] + [c for c in configs if c.startswith("EQ")], body), ""]
+
+    path = os.path.join(a.dir, "summary.md")
+    open(path, "w").write("\n".join(out) + "\n")
+    print("\n".join(out))
+    print(f"\nwrote {path}")
+
+
+if __name__ == "__main__":
+    main()

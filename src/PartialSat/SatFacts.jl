@@ -91,12 +91,19 @@ mutable struct FactScorer
     free_names::Vector{String}
     out_is_int::Bool
     stats::FactStats
+    # `record` mode (idea B without idea C): never answer from the cache and never decide
+    # a constraint by lemma or counterexample, so every request costs the same Z3 checks
+    # as the plain scorer; but still keep results and Z3's violating inputs, because the
+    # recombination policy (Recombination.jl) reads both.
+    answer_from_cache::Bool
+    collect_witnesses::Bool
 end
 
 function FactScorer(spec::CEXGeneration.Spec, grammar::AbstractGrammar,
                     css::CEXGeneration.ConstraintSatSolver;
                     start_type::Symbol = :Expr, use_lemmas::Bool = true,
                     use_witnesses::Bool = true, max_witnesses::Int = 256,
+                    answer_from_cache::Bool = true, collect_witnesses::Bool = use_witnesses,
                     verbose::Bool = false)
     sf = spec.synth_funs[1]
     free_names = String[fv.name for fv in spec.free_vars]
@@ -108,7 +115,8 @@ function FactScorer(spec::CEXGeneration.Spec, grammar::AbstractGrammar,
                     Int[], 1, Set{Vector{Int}}(), sexprs,
                     Any[_compile(c, var_index, sf.name) for c in sexprs], var_index,
                     sf.name, String[p for (p, _) in sf.params],
-                    free_names, sf.sort != "Bool", FactStats())
+                    free_names, sf.sort != "Bool", FactStats(),
+                    answer_from_cache, collect_witnesses || use_witnesses)
     use_lemmas && derive_lemmas!(fs; verbose)
     return fs
 end
@@ -133,7 +141,7 @@ function _rule_term(fs::FactScorer, r::Int)::String
         g = g2
         RuleNode(r, children)
     end
-    term = _SF.substitute_params(_SF.rulenode_to_smt2(node, g), fs.param_names, fs.free_names)
+    term = _SF.params_to_free_vars(_SF.rulenode_to_smt2(node, g), fs.param_names, fs.free_names)
     return fs.out_is_int ? _SF._wrap_bool_to_int(term) : term
 end
 
@@ -345,7 +353,7 @@ function _compile_program(fs::FactScorer, program::RuleNode)
     catch
         return nothing
     end
-    body = _SF.substitute_params(body, fs.param_names, fs.free_names)
+    body = _SF.params_to_free_vars(body, fs.param_names, fs.free_names)
     fs.out_is_int && (body = _SF._wrap_bool_to_int(body))
     n = _compile(_SF.read_sexprs(body)[1], fs.var_index, fs.synth_name)
     return (n === nothing || _uses_out(n)) ? nothing : n
@@ -374,6 +382,7 @@ from the cache or by lemma → stored counterexample → Z3. `exprs` is the
 """
 function score!(fs::FactScorer, program::RuleNode, exprs = nothing)::PartialSatResult
     fs.stats.calls += 1
+    fs.answer_from_cache || return _score_fresh!(fs, program, exprs)
     hit = get(fs.cache, program, nothing)
     if hit !== nothing
         fs.stats.cache_hits += 1
@@ -427,7 +436,7 @@ function _score_fresh!(fs::FactScorer, p::RuleNode, exprs)::PartialSatResult
     if fs.use_witnesses && !all(decided) && !isempty(fs.witnesses)
         t = time()
         body = first(values(exprs))
-        body = _SF.substitute_params(body, fs.param_names, fs.free_names)
+        body = _SF.params_to_free_vars(body, fs.param_names, fs.free_names)
         fs.out_is_int && (body = _SF._wrap_bool_to_int(body))
         cand = _compile(_SF.read_sexprs(body)[1], fs.var_index, fs.synth_name)
         if cand !== nothing && !_uses_out(cand)
@@ -456,7 +465,7 @@ function _score_fresh!(fs::FactScorer, p::RuleNode, exprs)::PartialSatResult
     mask = .!decided
     if any(mask)
         t = time()
-        status, models = _SF.check_constraints_masked(fs.css, exprs, mask; witnesses = fs.use_witnesses)
+        status, models = _SF.check_constraints_masked(fs.css, exprs, mask; witnesses = fs.collect_witnesses)
         st.t_z3 += time() - t
         st.z3_checks += count(mask)
         for i in 1:n

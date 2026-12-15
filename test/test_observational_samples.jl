@@ -95,6 +95,25 @@ end
                                                          rng = MersenneTwister(1), mode = :nonsense)
     end
 
+    @testset "samples are re-keyed to the synth-fun's parameter names" begin
+        # CLIA array_sum: declare-var x1 x2, synth-fun fnd_sum (y1 y2)
+        path = joinpath(CEGIS_ROOT, "benchmarks", "sygus_clia_2018", "array_sum_5", "array_sum2.sl")
+        spec = CEGIS.CEXGeneration.parse_spec_from_file(path)
+        raw = PST.observational_samples(spec; n_samples = 16, rng = MersenneTwister(3))
+        keyed = PST.samples_for_params(spec, raw)
+        @test all(d -> sort(collect(keys(d))) == [:y1, :y2], keyed)
+        @test [(d[:y1], d[:y2]) for d in keyed] == [(d[:x1], d[:x2]) for d in raw]
+        # y1 and y2 must now evaluate, and to different behaviour
+        g = CEGIS.build_grammar_from_spec(path)
+        i1 = findfirst(==(:y1), g.rules); i2 = findfirst(==(:y2), g.rules)
+        out(i) = [HerbInterpret.execute_on_input(g, RuleNode(i), d) for d in keyed]
+        @test out(i1) != out(i2)
+        # a spec whose names already agree is untouched
+        same = _spec_with_constraints(["(>= (f x) x)"], ["x"])
+        s0 = PST.observational_samples(same; n_samples = 4, rng = MersenneTwister(1))
+        @test PST.samples_for_params(same, s0) == s0
+    end
+
     @testset "sample count is honoured and every variable is bound" begin
         spec = _spec_with_constraints(["(=> (< x 40) (= (f x y) 3))"], ["x", "y"])
         for n in (8, 16, 32)

@@ -31,15 +31,24 @@ const CEX = CEGIS.CEXGeneration
 # doesn't blow up into a cartesian product of behaviorally-identical programs.
 # This is what makes higher cost bounds tractable.
 
-function make_program_to_outputs(spec, grammar; n_samples::Int=32, seed::Int=1234)
-    rng = MersenneTwister(seed)
+"""The fixed observational sample (relation EQ1 of RQ3), keyed by free-variable names."""
+obs_seed() = parse(Int, get(ENV, "OBS_SEED", "1234"))   # RQ3: EQ1 under several random samples
+
+function base_samples(spec; n_samples::Int=32, seed::Int=obs_seed())
     # Sample construction lives in PartialSat/ObservationalSamples.jl, where it is
     # covered by tests; what the sample can distinguish decides what the bank keeps,
     # and SAMPLE_MODE=uniform|literals trades resolution against bank collapse.
     mode = Symbol(get(ENV, "SAMPLE_MODE", "literals"))
-    samples = PS.observational_samples(spec; n_samples, rng, mode)
+    return PS.observational_samples(spec; n_samples, rng = MersenneTwister(seed), mode)
+end
+
+function make_program_to_outputs(spec, grammar; n_samples::Int=32, seed::Int=obs_seed(),
+                                 inputs::Union{Nothing,Vector{Dict{Symbol,Any}}}=nothing)
+    raw = inputs === nothing ? base_samples(spec; n_samples, seed) : inputs
+    samples = PS.samples_for_params(spec, raw)
+    n_in = length(samples)
     return function (prog::RuleNode)
-        out = Vector{Any}(undef, n_samples)
+        out = Vector{Any}(undef, n_in)
         for (k, inp) in enumerate(samples)
             out[k] = try
                 execute_on_input(grammar, prog, inp)
@@ -103,6 +112,8 @@ const SIG_CALLS = Ref(0)      # candidates that reached the equivalence gate
 const SIG_DUPES = Ref(0)      # of those, ones whose signature was already seen
 const SIG_TIME  = Ref(0.0)    # time spent computing signatures
 const SIG_ERRORS = Ref(0)     # candidates whose signature could not be computed
+const SIG_CALLS_TOTAL = Ref(0) # SIG_CALLS summed over rounds and problems (never reset here)
+const SIG_TIME_TOTAL = Ref(0.0) # SIG_TIME summed over rounds and problems (never reset here)
 
 function reset_sig_counters!()
     SIG_CALLS[] = 0; SIG_DUPES[] = 0; SIG_TIME[] = 0.0; SIG_ERRORS[] = 0
@@ -136,10 +147,11 @@ const ROUND_STARTED  = Ref(0.0)
 function arm_round_deadline!(seconds::Float64)
     ROUND_STARTED[]  = time()
     ROUND_DEADLINE[] = isfinite(seconds) ? time() + seconds : Inf
+    PS.set_combine_deadline!(seconds)      # the same budget, checked inside combine
     return nothing
 end
 
-disarm_round_deadline!() = (ROUND_DEADLINE[] = Inf; nothing)
+disarm_round_deadline!() = (ROUND_DEADLINE[] = Inf; PS.set_combine_deadline!(Inf); nothing)
 
 @inline function check_round_deadline()
     if time() > ROUND_DEADLINE[]
@@ -148,11 +160,22 @@ disarm_round_deadline!() = (ROUND_DEADLINE[] = Inf; nothing)
     return nothing
 end
 
+# The merge log, the gate mirror and the per-round inputs of the RQ3 relations live in
+# src/PartialSat/EquivalenceRelations.jl, where they are tested.
+const MergeLog = PS.MergeLog
+const log_merge! = PS.log_merge!
+const merge_pairs_smt = PS.merge_pairs_smt
+const OUTPUT_RELATIONS = PS.OUTPUT_RELATIONS
+const round_inputs = PS.round_inputs
+
 """
     make_program_to_signature(spec, grammar, css; mode)
 
 Build the `program_to_outputs` function for the iterator. `mode` is one of
-`:observational`, `:constraint`, `:both` (env var EQUIV).
+`:observational`, `:constraint`, `:both`, `:none` (env var EQUIV), or one of the RQ3
+input relations `:cex`, `:mixed`, `:spec`, which are observational equivalence on the
+given `inputs`. A fresh signature function is built for every round (its counters and
+representatives belong to that round's bank); `merge_log` records the merges it makes.
 
 Note on types: only programs of the start type carry a meaningful constraint
 signature — a boolean guard is not a candidate for the synthesised function, so
@@ -161,21 +184,40 @@ mode; otherwise every guard in the grammar would collapse into a single bank
 entry and the search could not build conditions at all.
 """
 function make_program_to_signature(spec, grammar, css; mode::Symbol=:observational,
-                                   n_samples::Int=32, seed::Int=1234, scorer=nothing)
-    obs = make_program_to_outputs(spec, grammar; n_samples, seed)
-    seen = Dict{Symbol,Set{Vector{UInt64}}}()   # for counting only
-    function count_and_return(sig, T)
+                                   n_samples::Int=32, seed::Int=obs_seed(), scorer=nothing,
+                                   inputs::Union{Nothing,Vector{Dict{Symbol,Any}}}=nothing,
+                                   merge_log::Union{Nothing,MergeLog}=nothing,
+                                   gate::Union{Nothing,PS.ClassGate}=nothing)
+    obs = make_program_to_outputs(spec, grammar; n_samples, seed,
+                                  inputs = mode in (:cex, :mixed, :spec) ? inputs : nothing)
+    # One representative per (return type, signature): the iterator's bank keeps exactly
+    # the first program to reach its gate with a given signature, so this mirrors it.
+    # The class policy (EQ_CLASS) decides what happens to a program whose signature is
+    # already in the bank: discard it (default), keep up to k per class, or discard only
+    # Z3-proved duplicates. The gate returns the signature the iterator should see.
+    gate === nothing && (gate = PS.ClassGate(; merge_log))
+    function count_and_return(sig, T, prog)
         SIG_CALLS[] += 1
-        key = UInt64[hash(x) for x in sig]
-        s = get!(seen, T, Set{Vector{UInt64}}())
-        key in s ? (SIG_DUPES[] += 1) : push!(s, key)
-        return sig
+        SIG_CALLS_TOTAL[] += 1
+        sig2, merged = PS.gate!(gate, T, sig, prog)
+        merged && (SIG_DUPES[] += 1)
+        return sig2
     end
 
-    mode === :observational && return function (prog::RuleNode)
+    # :none — no equivalence at all. The iterator still needs the hook to enforce the
+    # round deadline (see RoundDeadlineReached), so every program gets a fresh, unique
+    # signature: nothing is ever "already seen", and the bank keeps every syntax tree.
+    mode === :none && return function (prog::RuleNode)
         check_round_deadline()
-        _t = time(); sig = obs(prog); SIG_TIME[] += time() - _t
-        return count_and_return(sig, :obs)
+        SIG_CALLS[] += 1
+        SIG_CALLS_TOTAL[] += 1
+        return Any[SIG_CALLS_TOTAL[]]
+    end
+
+    mode in OUTPUT_RELATIONS && return function (prog::RuleNode)
+        check_round_deadline()
+        _t = time(); sig = obs(prog); _dt = time() - _t; SIG_TIME[] += _dt; SIG_TIME_TOTAL[] += _dt
+        return count_and_return(sig, HerbGrammar.return_type(grammar, prog), prog)
     end
 
     return function (prog::RuleNode)
@@ -196,8 +238,8 @@ function make_program_to_signature(spec, grammar, css; mode::Symbol=:observation
                 Any[:unscorable]
             end
         end
-        SIG_TIME[] += time() - _t
-        return count_and_return(sig, T)
+        _dt = time() - _t; SIG_TIME[] += _dt; SIG_TIME_TOTAL[] += _dt
+        return count_and_return(sig, T, prog)
     end
 end
 
@@ -217,14 +259,19 @@ end
 
 `SAT_FACTS` modes: `off` (plain scorer, the historical behaviour), `cache` (results
 cached per program, nothing inferred), `lemmas` (cache + lemma inference),
-`witnesses` (cache + stored counterexamples), `full` (all three).
+`witnesses` (cache + stored counterexamples), `full` (all three), `record` (plain Z3
+work, but results and counterexamples kept for idea B).
 """
 function make_fact_scorer(spec, grammar, css, mode::Symbol)
     mode === :off && return nothing
-    mode in (:cache, :lemmas, :witnesses, :full) ||
-        error("SAT_FACTS must be off, cache, lemmas, witnesses or full; got $mode")
+    mode in (:cache, :lemmas, :witnesses, :full, :record) ||
+        error("SAT_FACTS must be off, cache, lemmas, witnesses, full or record; got $mode")
+    # :record is the plain scorer's Z3 work (no cache answers, no lemmas, no refutation by
+    # stored counterexamples) that still records results and counterexamples, so idea B
+    # can run without idea C.
     fs = PS.FactScorer(spec, grammar, css;
         use_lemmas = mode in (:lemmas, :full), use_witnesses = mode in (:witnesses, :full),
+        answer_from_cache = mode !== :record, collect_witnesses = mode === :record,
         verbose = true)
     println("   fact scorer: SAT_FACTS=$mode")
     return fs
@@ -277,7 +324,11 @@ end
 """Per-round Z3 usage, and how the fact scorer decided constraints (when enabled)."""
 function print_fact_stats(scorer, before, z3_checks, z3_time, round_wall)
     line = "   z3: $(z3_checks) per-constraint checks, $(round(z3_time, digits = 2))s of $(round(round_wall, digits = 1))s round"
-    if scorer !== nothing
+    if scorer isa PS.TestScorer
+        st = scorer.stats
+        line *= "  |  tests: $(length(scorer.tests)) counterexample test(s), $(st.verify_calls) verification(s), " *
+                "$(st.calls) request(s), $(st.not_evaluable) not evaluable"
+    elseif scorer !== nothing
         now = PS.snapshot(scorer.stats)
         d(f) = getfield(now, f) - getfield(before, f)
         slots = d(:slots)
@@ -299,7 +350,25 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
                     sat_facts::Symbol=Symbol(get(ENV, "SAT_FACTS", "off")),
                     recombine::Symbol=Symbol(get(ENV, "RECOMBINE", "off")),
                     guard_synth::Bool=get(ENV, "GUARD_SYNTH", "0") == "1",
-                    guard_time::Float64=_envf("GUARD_TIME", 30.0))
+                    guard_time::Float64=_envf("GUARD_TIME", 30.0),
+                    scorer_kind::Symbol=:proof, seed_mode::Symbol=:ranked,
+                    seed_rng=nothing, adaptive_rounds::Bool=false, cost_step::Float64=0.0)
+    # scorer_kind  :proof — per-constraint satisfaction proved by Z3 (the method under study)
+    #              :tests — per-constraint satisfaction on counterexample tests (TestScorer)
+    # seed_mode    :ranked — seeds are the top building blocks + complementary cover
+    #              :random — the same NUMBER of seeds, drawn uniformly from every composite
+    #                        program scored so far (needs `seed_rng`)
+    #              :none   — no seeds: every round starts from the grammar terminals
+    # cost_step    round r searches up to max_cost + (r-1)·cost_step (iterative cost deepening;
+    #              0 keeps the bound fixed). The unguided baseline uses it, because without
+    #              seeds a fixed bound caps what is reachable at all.
+    # adaptive_rounds — a round whose seeds equal the previous round's would re-enumerate
+    #              the same programs; instead its enumeration budget doubles, and if the
+    #              previous identical round exhausted the bounded space the search stops.
+    #              Makes the wall-clock budget the only binding limit.
+    scorer_kind in (:proof, :tests) || error("scorer_kind must be :proof or :tests")
+    seed_mode in (:ranked, :random, :none) || error("seed_mode must be :ranked, :random or :none")
+    seed_mode === :random && seed_rng === nothing && error("seed_mode=:random needs seed_rng")
     spec = CEX.parse_spec_from_file(path)
     grammar = grammar === nothing ? CEGIS.build_grammar_from_spec(path) : grammar
 
@@ -343,16 +412,80 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
     seen = Set{String}()
     costs = rule_costs_with_bias(grammar)
     equiv_mode = Symbol(get(ENV, "EQUIV", "observational"))
-    equiv_mode in (:observational, :constraint, :both) ||
-        error("EQUIV must be observational, constraint or both; got $equiv_mode")
-    scorer = make_fact_scorer(spec, grammar, css, sat_facts)
-    prog_outputs = make_program_to_signature(spec, grammar, css; mode = equiv_mode, scorer)
+    equiv_mode in (:observational, :constraint, :both, :none, :cex, :mixed, :spec) ||
+        error("EQUIV must be observational, constraint, both, none, cex, mixed or spec; got $equiv_mode")
+    equiv_mode in (:cex, :mixed) && !(scorer_kind === :proof && sat_facts === :record) &&
+        error("EQUIV=$equiv_mode takes its counterexamples from the fact scorer: use SAT_FACTS=record")
+    scorer = if scorer_kind === :tests
+        (sat_facts === :off && recombine === :off && !guard_synth && equiv_mode in (:observational, :none)) ||
+            error("the test scorer runs with SAT_FACTS=off, RECOMBINE=off, no guard synthesis and EQUIV=observational or none")
+        println("   scorer: TEST-BASED (constraint flags on counterexample tests, Z3 only to verify)")
+        PS.TestScorer(spec, grammar, css)
+    else
+        make_fact_scorer(spec, grammar, css, sat_facts)
+    end
+    # The inputs of the output-based relations (thesis RQ3). EQ1's sample is the base of
+    # EQ3 and the padding of EQ4; EQ4's points are derived by Z3 once, inside the budget.
+    vars = [Symbol(fv.name) for fv in spec.free_vars]
+    base_inputs = base_samples(spec)
+    spec_inputs, spec_stats = nothing, nothing
+    if equiv_mode === :spec
+        spec_inputs, spec_stats = PS.spec_derived_samples(spec; n_samples = length(base_inputs), pad = base_inputs)
+        println("   spec-derived inputs: $(spec_stats.n_derived) derived " *
+                "(regions=$(spec_stats.regions) boundaries=$(spec_stats.boundaries) ties=$(spec_stats.ties)), " *
+                "$(spec_stats.n_padded) padded from the sample, $(spec_stats.n_queries) Z3 queries " *
+                "in $(round(spec_stats.time, digits=2))s")
+    end
+    merge_log = MergeLog(; rng = MersenneTwister(hash(path) % UInt32))
+    # Class policy (RQ3 follow-up): EQ_CLASS = discard | keep<k> | verified.
+    # Parts combine with '+', e.g. verified+smallest.
+    class_policy = get(ENV, "EQ_CLASS", "discard")
+    class_parts = split(class_policy, "+")
+    all(x -> x in ("discard", "verified", "smallest") || occursin(r"^keep\d+$", x), class_parts) ||
+        error("EQ_CLASS parts must be discard, keep<k>, verified or smallest; got $class_policy")
+    ki = findfirst(x -> startswith(x, "keep"), class_parts)
+    class_k = ki === nothing ? 1 : parse(Int, class_parts[ki][5:end])
+    verifier = "verified" in class_parts ? PS.MergeVerifier(spec, grammar) : nothing
+    class_smallest = "smallest" in class_parts
+    round_gates = PS.ClassGate[]
+    witness_pool() = scorer isa PS.FactScorer ? scorer.witnesses : Dict{String,Any}[]
+    exhausted_rounds = Ref(0); n_inputs_last = Ref(0)
     policy, gsynth = make_recombination(scorer, recombine, guard_synth)
     println("   bank equivalence: $equiv_mode" *
             (equiv_mode === :observational ? " (32 sampled inputs)" :
+             equiv_mode === :cex ? " (outputs on the all-zero input and the most recent counterexamples, per round)" :
+             equiv_mode === :mixed ? " (the sample, its last points replaced by counterexamples, per round)" :
+             equiv_mode === :spec ? " (outputs on specification-derived inputs)" :
+             equiv_mode === :none ? " (no deduplication: every distinct syntax tree enters the bank)" :
              " (satisfied-constraint subset, Z3-proved; guards stay behavioural)"))
+    println("   class policy: $class_policy" * (equiv_mode in OUTPUT_RELATIONS ? ", sample seed $(obs_seed())" : ""))
     history = NamedTuple[]      # per-round best, for the end-of-problem report
     t0 = time()
+    # Uniform sample (reservoir) of every composite start-type program scored, for random seeds.
+    reservoir = RuleNode[]; n_offered = Ref(0)
+    on_scored = seed_mode === :random ? function (p, _)
+        (p isa RuleNode && length(p) > 1) || return
+        n_offered[] += 1
+        if length(reservoir) < 2000
+            push!(reservoir, p)
+        else
+            j = rand(seed_rng, 1:n_offered[])
+            j <= 2000 && (reservoir[j] = p)
+        end
+    end : nothing
+    round_seeds = RuleNode[]
+    prev_seeds = nothing; prev_budget = round_enum; prev_exhausted = false; prev_inputs = nothing
+    report_verifier() = verifier === nothing ||
+        println("   merge verifier: $(verifier.n_checks) Z3 checks, $(verifier.n_equiv) equivalent, ",
+                "$(verifier.n_distinct) distinct, $(verifier.n_unknown) unknown ($(verifier.n_error) Z3 errors)")
+    equiv_summary() = (report_verifier(); (; relation = equiv_mode, n_merges = merge_log.n_merges,
+                         pairs = merge_pairs_smt(merge_log, grammar), exhausted_rounds = exhausted_rounds[],
+                         n_inputs = n_inputs_last[], spec = spec_stats,
+                         class_policy, n_extra = sum((g.n_extra for g in round_gates); init = 0),
+                         n_smaller = sum((g.n_smaller for g in round_gates); init = 0), obs_seed = obs_seed(),
+                         verify = verifier === nothing ? nothing :
+                             (; checks = verifier.n_checks, equiv = verifier.n_equiv, distinct = verifier.n_distinct,
+                                unknown = verifier.n_unknown, errors = verifier.n_error, time = verifier.time)))
 
     # Shared exit for a full solution, whoever built it: verify it independently with the
     # all-or-nothing counterexample query and report.
@@ -363,8 +496,10 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
         print_history(basename(path), history)
         return (; solved = v.status == :unsat, program = entry.expr, node = entry.program,
                   bank, grammar, history, round = r, time = time() - t0, solved_by,
+                  scorer, css, spec, seeds = r <= 1 ? initial_seeds : round_seeds, n_distinct = length(seen),
                   recombination = policy === nothing ? nothing : PS.snapshot_stats(policy.stats),
-                  guards = gsynth === nothing ? nothing : PS.snapshot_stats(gsynth.stats))
+                  guards = gsynth === nothing ? nothing : PS.snapshot_stats(gsynth.stats),
+                  equiv = equiv_summary())
     end
 
     # Idea D before any enumeration: score the start-type terminals, then try to join them.
@@ -387,11 +522,41 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
         this_round_time = min(round_time, remaining)
         # Round 1 starts from whatever was carried in from the previous problem
         # (empty for the first problem in a climb); later rounds seed from the bank.
-        seeds = r == 1 ? initial_seeds : select_seeds(bank; top_k)
+        scorer isa PS.TestScorer && r > 1 && PS.rescore_bank!(bank, scorer)
+        seeds = (r == 1 || seed_mode === :none) ? initial_seeds : select_seeds(bank; top_k)
+        round_cost = max_cost + (r - 1) * cost_step
+        if seed_mode === :random && r > 1
+            k = min(length(seeds), length(reservoir))
+            seeds = reservoir[randperm(seed_rng, length(reservoir))[1:k]]
+        end
+        this_round_enum = round_enum
+        # The equivalence gate's inputs are frozen for the round; EQ2/EQ3 refresh them
+        # from the counterexamples collected so far.
+        r_inputs = equiv_mode in OUTPUT_RELATIONS ?
+            round_inputs(equiv_mode, base_inputs, spec_inputs, witness_pool(), vars; n = length(base_inputs)) : nothing
+        n_inputs_last[] = r_inputs === nothing ? 0 : length(r_inputs)
+        merge_log.round = r
+        gate = PS.ClassGate(; k = class_k, verifier, smallest = class_smallest, merge_log)
+        push!(round_gates, gate)
+        prog_outputs = make_program_to_signature(spec, grammar, css; mode = equiv_mode, scorer,
+                                                 inputs = r_inputs, merge_log, gate)
+        # A round with the previous round's seeds re-enumerates the same space only if the
+        # gate's inputs are also unchanged.
+        if adaptive_rounds && cost_step == 0 && prev_seeds !== nothing && seeds == prev_seeds &&
+           r_inputs == prev_inputs
+            if prev_exhausted
+                println("\n-- round $r: same seeds as the previous round, which exhausted the bounded space; stopping --")
+                break
+            end
+            this_round_enum = 2 * prev_budget
+        end
+        round_seeds = seeds
         println("\n-- round $r/$rounds ", "-"^40)
         println("   budget: $(round(this_round_time, digits=1))s this round, $(round(remaining, digits=1))s left of the problem cap; " *
                 "elapsed $(round(time() - t0, digits=1))s")
-        println("   bounds: depth=$max_depth size=$max_size cost=$max_cost  |  bank subsets=$(length(bank.by_subset))  seeds=$(length(seeds))")
+        println("   bounds: depth=$max_depth size=$max_size cost=$round_cost  |  bank subsets=$(length(bank.by_subset))  seeds=$(length(seeds))")
+        r_inputs === nothing || println("   equivalence inputs ($equiv_mode): $(length(r_inputs)) " *
+                                        "(counterexample pool $(length(witness_pool())))")
         println("   scored so far: $(length(seen)) distinct candidate(s); best $(bank.best === nothing ? "-" : "$(bank.best.result.n_satisfied)/$(bank.best.result.n_total)")")
         for s in seeds[1:min(8, length(seeds))]
             println("     seed: $(rulenode2expr(s, grammar))")
@@ -399,7 +564,7 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
         length(seeds) > 8 && println("     … and $(length(seeds) - 8) more")
         flush(stdout)
         iterator = PS.SeededCostBUIterator(grammar, :Expr;
-            max_depth, max_size, max_cost, current_costs = costs,
+            max_depth, max_size, max_cost = round_cost, current_costs = costs,
             program_to_outputs = prog_outputs,
             seed_programs = seeds, seed_cost = 1.0, recombine = policy)
 
@@ -410,15 +575,15 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
         # slack keeps the inner deadline from pre-empting the loop's own clean exit.
         arm_round_deadline!(this_round_time * 1.05)
         z3_count0, z3_time0 = CEX.CSAT_CHECK_COUNT[], CEX.CSAT_CHECK_TIME[]
-        facts0 = scorer === nothing ? nothing : PS.snapshot(scorer.stats)
+        facts0 = scorer isa PS.FactScorer ? PS.snapshot(scorer.stats) : nothing
         t_round0 = time()
         res = try
-            PS.guided_partial_search(spec, grammar, iterator; scorer,
-                max_enumerations = round_enum, max_time = this_round_time,
+            PS.guided_partial_search(spec, grammar, iterator; scorer, on_scored,
+                max_enumerations = this_round_enum, max_time = this_round_time,
                 csat_solver = css, bank, seen, verbose = true,
                 log_every = parse(Int, get(ENV, "LOG_EVERY", "1000")))
         catch e
-            e isa RoundDeadlineReached || rethrow()
+            e isa RoundDeadlineReached || e isa PS.CombineDeadlineReached || rethrow()
             println("   round $r cut inside the enumerator after $(round(e.elapsed, digits=1))s " *
                     "(no candidate yielded for long enough to exhaust the budget); " *
                     "keeping what the bank already holds")
@@ -428,6 +593,13 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
         end
 
         round_wall = time() - t_round0
+        # The space under the bounds was exhausted when the iterator ran dry before both the
+        # enumeration budget and the time budget (`enumerated` counts the final, unused
+        # draw too, hence `<=`).
+        prev_exhausted = res.enumerated <= this_round_enum && round_wall < this_round_time && res.full === nothing &&
+                         res.enumerated > 0
+        prev_seeds = seeds; prev_budget = this_round_enum; prev_inputs = r_inputs
+        prev_exhausted && (exhausted_rounds[] += 1)
         z3_checks = CEX.CSAT_CHECK_COUNT[] - z3_count0
         z3_time = CEX.CSAT_CHECK_TIME[] - z3_time0
         print_fact_stats(scorer, facts0, z3_checks, z3_time, round_wall)
@@ -448,7 +620,7 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
                           expr = best === nothing ? nothing : best.expr,
                           elapsed = time() - t0,
                           round_wall, z3_checks, z3_time,
-                          facts = scorer === nothing ? nothing : PS.snapshot(scorer.stats)))
+                          facts = scorer isa PS.FactScorer ? PS.snapshot(scorer.stats) : nothing))
         println("   round $r: enumerated=$(res.enumerated) scored=$(res.scored) " *
                 "best=$(best === nothing ? "-" : "$(best.result.n_satisfied)/$(best.result.n_total)  $(best.expr)") " *
                 " subsets=$(length(bank.by_subset))  elapsed=$(round(time() - t0, digits=1))s")
@@ -485,10 +657,11 @@ function solve_spec(path::String; rounds::Int, round_enum::Int, round_time::Floa
     return (; solved = false,
               program = bank.best === nothing ? nothing : bank.best.expr,
               node = bank.best === nothing ? nothing : bank.best.program,
-              bank, grammar, history,
+              bank, grammar, history, scorer, css, spec, seeds = round_seeds, n_distinct = length(seen),
               round = rounds, time = time() - t0, solved_by = :none,
               recombination = policy === nothing ? nothing : PS.snapshot_stats(policy.stats),
-              guards = gsynth === nothing ? nothing : PS.snapshot_stats(gsynth.stats))
+              guards = gsynth === nothing ? nothing : PS.snapshot_stats(gsynth.stats),
+              equiv = equiv_summary())
 end
 
 # Bounds sized to the nested-ifelse max_N solution: depth 2N-1, size s_N where

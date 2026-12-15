@@ -125,6 +125,24 @@ function substitute_params(
 end
 
 """
+    params_to_free_vars(expr, param_names, free_var_names) :: String
+
+Rename the synth-fun's parameters in a candidate body to the spec's free variables
+(parameter `i` ↦ free variable `i`), the direction needed to evaluate a candidate *as the
+value of the application* `f(x_1, …, x_n)` — by the warm solver, the fact scorer and the
+concrete evaluators. (`substitute_params` maps the other way, for `define-fun` bodies.)
+Tokens are renamed simultaneously, so overlapping names (`(x y)` vs `(y x)`) cannot cascade.
+A no-op when the names already agree.
+"""
+function params_to_free_vars(expr::String, param_names::Vector{String},
+                             free_var_names::Vector{String})::String
+    n = min(length(param_names), length(free_var_names))
+    m = Dict(param_names[i] => free_var_names[i] for i in 1:n if param_names[i] != free_var_names[i])
+    isempty(m) && return expr
+    return replace(expr, r"[^\s()]+" => t -> get(m, t, t))
+end
+
+"""
 Detect if an SMT-LIB2 expression is likely a boolean (comparison or logical operator).
 
 Note: `ite` (ifelse) is NOT included because it returns Int when both branches are Int.

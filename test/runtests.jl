@@ -32,9 +32,11 @@ CEGIS.CEXGeneration.set_default_candidate_parser(CEGIS.CEXGeneration.SymbolicCan
     include("test_parsing_utilities.jl")
     include("test_sygus_grammar.jl")
     include("test_observational_samples.jl")
+    include("test_equivalence_relations.jl")
     include("test_constraint_satisfaction.jl")
     include("test_constraint_satisfaction_solver.jl")
     include("test_sat_facts.jl")
+    include("test_test_scorer.jl")
     include("test_recombination.jl")
     include("test_e2e_synthesis.jl")
 end

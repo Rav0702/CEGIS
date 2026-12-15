@@ -43,6 +43,35 @@ end
 
 @testset "Recombination (B) and guard synthesis (D)" begin
 
+    @testset "combine: cost-ordered tuples give exactly the stock enumeration" begin
+        # Biased costs (ifelse 0.2, comparisons 0.5) put many sums on the cost bound itself,
+        # which is where a pruned enumeration could disagree with the stock filter.
+        function biased(g)
+            c = fill(1.0, length(g.rules))
+            for (i, r) in enumerate(g.rules)
+                (r isa Expr && r.head === :call) || continue
+                r.args[1] === :ifelse && (c[i] = 0.2)
+                r.args[1] in (:<, :>, :<=, :>=, :(==)) && (c[i] = 0.5)
+            end
+            c
+        end
+        for (parts, cost) in ((("max_n", "split", "d0", "max3.sl"), 5.0),
+                              (("piecewise_n", "d0", "piecewise3.sl"), 4.7),
+                              (("sygus_clia_2018", "array_sum_5", "array_sum2.sl"), 4.4))
+            g = CEGIS.build_grammar_from_spec(_rc_path(parts...))
+            for costs in (fill(1.0, length(g.rules)), biased(g))
+                run() = sort!([string(rulenode2expr(p, g)) for p in
+                               PSR.SeededCostBUIterator(g, :Expr; max_depth = 5, max_size = 14,
+                                                        max_cost = cost, current_costs = costs)])
+                PSR.STOCK_COMBINE[] = true
+                stock = try run() finally PSR.STOCK_COMBINE[] = false end
+                fast = run()
+                @test !isempty(stock)
+                @test fast == stock
+            end
+        end
+    end
+
     @testset "B: U(A, B) bounds every guard" begin
         spec, grammar, fs = _rc_setup(_rc_path("max_n", "split", "d0", "max3.sl"))
         css = fs.css

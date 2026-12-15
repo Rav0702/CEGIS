@@ -9,6 +9,12 @@
 #   piecewise_N      N = 2…12   N independent bracket constraints, arity stays 1.
 #   max_N            N = 3…16   in three constraint granularities (see below).
 #
+# and, at tier d1 only, three families that stress guard synthesis (see their section):
+#
+#   array_sum_N         N = 2…8   guards and leaves over computed sums.
+#   piecewise_linear_N  N = 2…8   piecewise_N brackets with leaves x + c_i.
+#   linear_N            N = 2…6   no case split; a negative control.
+#
 # A family is useful here only if (a) its spec splits into many independently
 # checkable constraints, so the partial-satisfaction score is graded rather than 0/1,
 # and (b) solution_N embeds solution_{N-1}, so seed transfer between problems pays off.
@@ -37,6 +43,7 @@
 #   julia --project benchmarks/generate_suite.jl                  # all families, tier d0
 #   julia --project benchmarks/generate_suite.jl --tier d0,d1     # several tiers
 #   julia --project benchmarks/generate_suite.jl --family piecewise --validate
+#   julia --project benchmarks/generate_suite.jl --family array_sum,piecewise_linear,linear --validate
 #
 # --validate checks every emitted file: it parses, its declared grammar builds, the
 # family's reference solution is expressible as a RuleNode *over that grammar*, and
@@ -266,6 +273,145 @@ function max_reference(g::AbstractGrammar, n::Int)
 end
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Families that stress guard synthesis (emitted at tier d1: they need + and -)
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# The three families above are case splits whose guards compare terminals and whose
+# leaves are terminals — the easiest shape for guard synthesis (idea D). These three
+# each break one of those properties:
+#
+#   array_sum_N         guards over computed terms *and* computed leaves
+#                       (SyGuS-COMP array_sum_N_M shape).
+#   piecewise_linear_N  plain guards, computed leaves x + c_i.
+#   linear_N            no case split at all: a negative control.
+
+const ARRAY_SUM_THRESHOLD = 5
+
+"""
+`array_sum_N` over x1…xN: return the first adjacent sum x_i + x_{i+1} that exceeds
+the threshold, and 0 if none does. One constraint per case, N in total.
+"""
+function array_sum_spec(n::Int, tier::String)
+    xs = ["x$i" for i in 1:n]
+    m = ARRAY_SUM_THRESHOLD
+    call = "(arraySum " * join(xs, " ") * ")"
+    sums = ["(+ x$i x$(i + 1))" for i in 1:(n - 1)]
+    io = IOBuffer()
+    println(io, "(set-logic LIA)")
+    println(io)
+    println(io, "(synth-fun arraySum (", join(["($x Int)" for x in xs], " "), ") Int")
+    println(io, grammar_block(xs, [0, m], tier))
+    println(io, ")")
+    println(io)
+    for x in xs
+        println(io, "(declare-var $x Int)")
+    end
+    println(io)
+    for i in 1:(n - 1)
+        earlier = ["(<= $(sums[j]) $m)" for j in 1:(i - 1)]
+        cond = isempty(earlier) ? "(> $(sums[i]) $m)" :
+               "(and " * join(earlier, " ") * " (> $(sums[i]) $m))"
+        println(io, "(constraint (=> $cond (= $call $(sums[i]))))")
+    end
+    none = n == 2 ? "(<= $(sums[1]) $m)" : "(and " * join(["(<= $s $m)" for s in sums], " ") * ")"
+    println(io, "(constraint (=> $none (= $call 0)))")
+    println(io)
+    println(io, "(check-synth)")
+    return String(take!(io))
+end
+
+"""Reference: `ite(x1 + x2 > M, x1 + x2, ite(x2 + x3 > M, x2 + x3, … 0))`."""
+function array_sum_reference(g::AbstractGrammar, n::Int)
+    node = int_literal(g, 0)
+    for i in (n - 1):-1:1
+        s() = plus(g, var(g, "x$i"), var(g, "x$(i + 1)"))
+        node = ite(g, greater(g, s(), int_literal(g, ARRAY_SUM_THRESHOLD)), s(), node)
+    end
+    return node
+end
+
+"""
+`piecewise_linear_N`: the piecewise_N brackets, but bracket i returns x + c_i, so
+every leaf is a computed term while the guards stay `x < a_i`.
+"""
+function piecewise_linear_spec(n::Int, tier::String)
+    a = piecewise_thresholds(n)
+    c = piecewise_outputs(n)
+    io = IOBuffer()
+    println(io, "(set-logic LIA)")
+    println(io)
+    println(io, "(synth-fun pwlinear ((x Int)) Int")
+    println(io, grammar_block(["x"], sort(unique(vcat(a, c))), tier))
+    println(io, ")")
+    println(io)
+    println(io, "(declare-var x Int)")
+    println(io)
+    call = "(pwlinear x)"
+    for i in 1:n
+        lo = i == 1 ? nothing : a[i - 1]
+        hi = i == n ? nothing : a[i]
+        cond = lo === nothing ? "(< x $(hi))" :
+               hi === nothing ? "(>= x $(lo))" :
+               "(and (>= x $(lo)) (< x $(hi)))"
+        println(io, "(constraint (=> $cond (= $call (+ x $(c[i])))))")
+    end
+    println(io)
+    println(io, "(check-synth)")
+    return String(take!(io))
+end
+
+"""Reference: `ite(x < a1, x + c1, ite(x < a2, x + c2, … x + cN))`."""
+function piecewise_linear_reference(g::AbstractGrammar, n::Int)
+    a = piecewise_thresholds(n)
+    c = piecewise_outputs(n)
+    leaf(i) = plus(g, var(g, "x"), int_literal(g, c[i]))
+    node = leaf(n)
+    for i in (n - 1):-1:1
+        node = ite(g, less(g, var(g, "x"), int_literal(g, a[i])), leaf(i), node)
+    end
+    return node
+end
+
+"""
+`linear_N`: f = x1 - x2 + x3 - … (alternating signs), stated on the two half-spaces of
+x1 so the score has two constraints. No case split is needed: a negative control for
+guard synthesis.
+"""
+function linear_spec(n::Int, tier::String)
+    xs = ["x$i" for i in 1:n]
+    expr = xs[1]
+    for i in 2:n
+        expr = "($(iseven(i) ? "-" : "+") $expr $(xs[i]))"
+    end
+    call = "(linear " * join(xs, " ") * ")"
+    io = IOBuffer()
+    println(io, "(set-logic LIA)")
+    println(io)
+    println(io, "(synth-fun linear (", join(["($x Int)" for x in xs], " "), ") Int")
+    println(io, grammar_block(xs, [0], tier))
+    println(io, ")")
+    println(io)
+    for x in xs
+        println(io, "(declare-var $x Int)")
+    end
+    println(io)
+    println(io, "(constraint (=> (>= x1 0) (= $call $expr)))")
+    println(io, "(constraint (=> (< x1 0) (= $call $expr)))")
+    println(io)
+    println(io, "(check-synth)")
+    return String(take!(io))
+end
+
+"""Reference: `((x1 - x2) + x3) - …`."""
+function linear_reference(g::AbstractGrammar, n::Int)
+    node = var(g, "x1")
+    for i in 2:n
+        node = (iseven(i) ? minus : plus)(g, node, var(g, "x$i"))
+    end
+    return node
+end
+
+# ─────────────────────────────────────────────────────────────────────────────
 # RuleNode construction helpers (look rules up by expression, never by index)
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -282,6 +428,8 @@ _binop(g, op) = rule_index(g, r -> r isa Expr && r.head === :call && r.args[1] =
 less(g, a, b) = RuleNode(_binop(g, :<), [a, b])
 greater(g, a, b) = RuleNode(_binop(g, :>), [a, b])
 ite(g, c, t, e) = RuleNode(_binop(g, :ifelse), [c, t, e])
+plus(g, a, b) = RuleNode(_binop(g, :+), [a, b])
+minus(g, a, b) = RuleNode(_binop(g, :-), [a, b])
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Emission and validation
@@ -320,6 +468,18 @@ function enumerate_benchmarks(families::Vector{String}, tiers::Vector{String})
                     max_spec(n, tier, granularity),
                     g -> max_reference(g, n)))
             end
+        end
+    end
+    # The guard-synthesis stress families need + and -, so they are always emitted at d1.
+    for (fam, dir, range, spec, ref) in (
+            ("array_sum", "array_sum_n", 2:8, array_sum_spec, array_sum_reference),
+            ("piecewise_linear", "piecewise_linear_n", 2:8, piecewise_linear_spec, piecewise_linear_reference),
+            ("linear", "linear_n", 2:6, linear_spec, linear_reference))
+        fam in families || continue
+        base = dir == "linear_n" ? "linear" : fam
+        for n in range
+            push!(out, Benchmark(joinpath(OUT_ROOT, dir, "d1", "$base$n.sl"),
+                                 spec(n, "d1"), g -> ref(g, n)))
         end
     end
     return out

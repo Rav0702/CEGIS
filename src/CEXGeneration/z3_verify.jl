@@ -25,6 +25,10 @@ struct Z3Result
     unsat_core :: Vector{String}
 end
 
+# Hard per-process time limit (seconds) for every z3 subprocess. Without it a single
+# nonlinear query can hang a benchmark worker indefinitely.
+const Z3_SUBPROCESS_TIMEOUT_S = Ref(60)
+
 """
 Execute the z3 binary on a query string and return the raw result.
 
@@ -34,8 +38,10 @@ the low-level primitive shared by `_z3_run` (single check-sat) and the constrain
 satisfaction checker (multiple check-sat-assuming in one process).
 
 Returns `(stdout, exitcode, stderr)` with stdout/stderr already stripped.
+`timeout_s` caps the process (`z3 -T:…`); 0 disables the cap.
 """
-function _z3_exec(query::String)::Tuple{String,Int,String}
+
+function _z3_exec(query::String; timeout_s::Integer = Z3_SUBPROCESS_TIMEOUT_S[])::Tuple{String,Int,String}
     tmp = tempname() * ".smt2"
     try
         @debug "Z3: Writing query to temp file" tmp
@@ -45,7 +51,8 @@ function _z3_exec(query::String)::Tuple{String,Int,String}
         out = IOBuffer()
         err = IOBuffer()
         # ignorestatus: don't throw on non-zero exit code (Z3 exits 1 for unsat)
-        proc = run(pipeline(ignorestatus(`z3 $tmp`); stdout=out, stderr=err); wait=true)
+        cmd = timeout_s > 0 ? `z3 -T:$timeout_s $tmp` : `z3 $tmp`
+        proc = run(pipeline(ignorestatus(cmd); stdout=out, stderr=err); wait=true)
         result  = strip(String(take!(out)))
         err_msg = strip(String(take!(err)))
 

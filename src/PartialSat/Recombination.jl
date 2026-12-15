@@ -146,15 +146,22 @@ const _ORDER_EPS = 1e-7
 """
     combine(iter::SeededCostBUIterator, state)
 
-When `iter.recombine` is a `RecombinationPolicy`, the stock cost-based `combine` with one
-change: every `ifelse` combination is classified, and then dropped (`:prune`), re-ordered
-inside its cost tier (`:order`), or only counted (`:measure`). Without a policy it is the
-stock `combine`.
+The stock cost-based `combine` (HerbSearch, costbased_bus.jl) with two changes:
+
+- When `iter.recombine` is a `RecombinationPolicy`, every `ifelse` combination is
+  classified, and then dropped (`:prune`), re-ordered inside its cost tier (`:order`), or
+  only counted (`:measure`). Without a policy the combinations are exactly the stock ones.
+- Child tuples are enumerated in increasing cost and a branch stops once no completion
+  fits the cost bound (`_cost_ordered_tuples`), instead of materialising the whole
+  cartesian product of the bank and filtering it. The set of combinations is exactly the
+  stock one (tested against it, `STOCK_COMBINE`); with a large bank under the generic LIA
+  grammar the stock loop spent 99 % of a round walking tuples that fail the cost check.
+- The deadline in `COMBINE_DEADLINE` is checked on every tuple visited. The stock loop has
+  no such check, so a large bank could keep one `combine` call running for minutes past
+  the search's time budget.
 """
 function HerbSearch.combine(iter::SeededCostBUIterator, state::HerbSearch.GenericBUState)
     pol = iter.recombine
-    pol === nothing && return invoke(HerbSearch.combine,
-        Tuple{AbstractCostBasedBottomUpIterator,HerbSearch.GenericBUState}, iter, state)
 
     bank    = get_bank(iter)
     grammar = HerbConstraints.get_grammar(iter)
@@ -187,24 +194,21 @@ function HerbSearch.combine(iter::SeededCostBUIterator, state::HerbSearch.Generi
     nonterminal_shapes = HerbCore.UniformHole.(HerbConstraints.partition(HerbCore.Hole(.~grammar.isterminal), grammar), ([],))
     pair_cache = Dict{Tuple{RuleNode,RuleNode},Tuple{Bool,Bool,Int}}()
 
+    limit = get_measure_limit(iter)
     for shape in nonterminal_shapes
         child_types = Tuple(grammar.childtypes[findfirst(shape.domain)])
         child_lists = map(t -> get(addrs_by_type, t, Vector{AccessAddress}()), child_types)
         any(isempty, child_lists) && continue
+        rules = findall(shape.domain)
 
-        combos = Iterators.product(child_lists...)
-        combos = Iterators.filter(ch -> child_types == HerbSearch.get_return_type.(ch), combos)
-        combos = Iterators.filter(is_feasible, combos)
-        combos = Iterators.filter(any_new, combos)
-
-        for child_tuple in combos
-            for rule_idx in findall(shape.domain)
+        visit = function (child_tuple)
+            for rule_idx in rules
                 rule_cost  = HerbSearch.get_rule_cost(iter, rule_idx)
                 total_cost = rule_cost + sum(a -> HerbSearch.get_measure(a), child_tuple)
                 total_cost > get_measure_limit(iter) && continue
 
                 priority = total_cost
-                if rule_idx in pol.selection_rules
+                if pol !== nothing && rule_idx in pol.selection_rules
                     t = time()
                     bp = pol.branch_positions[rule_idx]
                     A = prog_of(child_tuple[bp[1]]); B = prog_of(child_tuple[bp[2]])
@@ -231,8 +235,91 @@ function HerbSearch.combine(iter::SeededCostBUIterator, state::HerbSearch.Generi
                 _mark_seen!(bank, child_tuple)
             end
         end
+
+        if STOCK_COMBINE[]
+            # HerbSearch's product-then-filter, kept for the equivalence test.
+            combos = Iterators.product(child_lists...)
+            combos = Iterators.filter(_combine_tick, combos)
+            combos = Iterators.filter(ch -> child_types == HerbSearch.get_return_type.(ch), combos)
+            combos = Iterators.filter(is_feasible, combos)
+            combos = Iterators.filter(any_new, combos)
+            foreach(visit, combos)
+        else
+            rc_min = minimum(HerbSearch.get_rule_cost(iter, r) for r in rules)
+            _cost_ordered_tuples(visit, child_lists, limit - rc_min,
+                                 HerbSearch.get_max_depth(iter), HerbSearch.get_max_size(iter))
+        end
     end
     return state.combinations, state
+end
+
+"""Use HerbSearch's original product-then-filter enumeration in `combine` (tests only)."""
+const STOCK_COMBINE = Ref(false)
+
+"""
+    _cost_ordered_tuples(f, child_lists, budget, max_depth, max_size)
+
+Call `f(child_tuple)` for exactly the tuples the stock `combine` keeps — one address per
+child list, at least one of them new, every child shallower than `max_depth`, sizes
+summing below `max_size` — restricted to those whose children's measures sum to at most
+`budget` (the cost bound minus the cheapest rule of the shape; a tuple above it fails the
+per-rule cost check for every rule). Child lists are walked in increasing measure, so a
+branch stops as soon as its partial cost plus the cheapest completion exceeds the budget,
+instead of materialising the whole cartesian product and filtering it.
+"""
+function _cost_ordered_tuples(f, child_lists, budget::Float64, max_depth::Int, max_size::Int)
+    k = length(child_lists)
+    lists = [sort(l; by = HerbSearch.get_measure) for l in child_lists]
+    min_rest = zeros(k + 1)
+    for j in k:-1:1
+        min_rest[j] = min_rest[j + 1] + HerbSearch.get_measure(lists[j][1])
+    end
+    buf = Vector{AccessAddress}(undef, k)
+    _cot_rec(f, lists, min_rest, budget + 1e-6, max_depth, max_size, buf, 1, 0.0, 0, false)
+    return nothing
+end
+
+function _cot_rec(f, lists, min_rest, budget, max_depth, max_size, buf, j, cost, size, anynew)
+    k = length(lists)
+    if j > k
+        anynew && f(Tuple(buf))
+        return
+    end
+    for a in lists[j]
+        _combine_tick(nothing)
+        c = cost + HerbSearch.get_measure(a)
+        c + min_rest[j + 1] > budget && break           # lists are sorted by measure
+        a.depth < max_depth || continue
+        s = size + a.size
+        s + (k - j) < max_size || continue              # every later child has size ≥ 1
+        buf[j] = a
+        _cot_rec(f, lists, min_rest, budget, max_depth, max_size, buf, j + 1, c, s, anynew || a.new_shape)
+    end
+end
+
+"""Thrown out of `combine` once `COMBINE_DEADLINE` (an absolute `time()`) has passed."""
+struct CombineDeadlineReached <: Exception
+    elapsed::Float64
+end
+
+const COMBINE_DEADLINE = Ref(Inf)
+const COMBINE_STARTED  = Ref(0.0)
+const _COMBINE_TICKS   = Ref(0)
+
+"""Set (seconds from now) or clear (`Inf`) the deadline checked inside `combine`."""
+function set_combine_deadline!(seconds::Float64)
+    COMBINE_STARTED[] = time()
+    COMBINE_DEADLINE[] = isfinite(seconds) ? time() + seconds : Inf
+    return nothing
+end
+
+# Called on every child tuple; reads the clock every 4096 tuples.
+function _combine_tick(_)
+    _COMBINE_TICKS[] += 1
+    if _COMBINE_TICKS[] & 4095 == 0 && time() > COMBINE_DEADLINE[]
+        throw(CombineDeadlineReached(time() - COMBINE_STARTED[]))
+    end
+    return true
 end
 
 function _mark_seen!(bank, child_tuple)

@@ -78,6 +78,43 @@ flag must route the stateless API through it while staying backwards compatible.
         end
     end
 
+    @testset "params named differently from the free vars (CLIA array style)" begin
+        # synth-fun f (y1 y2) over declare-var x1 x2 — the candidate is written in y1/y2.
+        s = CG.Spec(); s.logic = "LIA"
+        s.synth_funs = [CG.SynthFun("f", [("y1", "Int"), ("y2", "Int")], "Int")]
+        s.free_vars = [CG.FreeVar("x1", "Int"), CG.FreeVar("x2", "Int")]
+        s.constraints = ["(=> (> (+ x1 x2) 5) (= (f x1 x2) (+ x1 x2)))",
+                         "(=> (<= (+ x1 x2) 5) (= (f x1 x2) 0))"]
+        css = CG.ConstraintSatSolver(s)
+        for (c, want) in (("(+ y1 y2)", [true, false]), ("0", [false, true]),
+                          ("(ite (> (+ y1 y2) 5) (+ y1 y2) 0)", [true, true]), ("y2", [false, false]))
+            r = CG.check_constraint_satisfaction(css, "f", c)
+            @test r.satisfied == want
+            @test all(st -> st !== :unknown, r.status)
+            @test r.satisfied == CG.check_constraint_satisfaction(s, "f", c).satisfied   # subprocess path
+        end
+        # nonlinear candidates go to a z3 subprocess, with the same answers
+        before = CG.CSAT_SUBPROCESS_COUNT[]
+        for (c, want) in (("(* y1 y2)", [false, false]), ("(ite (> (* y1 y2) 100) (+ y1 y2) 0)", [false, false]),
+                          ("(ite (> (+ y1 y2) 5) (+ (* y1 1) y2) 0)", [true, true]))
+            @test CG.check_constraint_satisfaction(css, "f", c).satisfied == want
+        end
+        @test CG.CSAT_SUBPROCESS_COUNT[] - before == 4      # the two genuinely nonlinear ones
+        # linear-only mode refuses nonlinear products instead
+        CG.CSAT_LINEAR_ONLY[] = true
+        try
+            r = CG.check_constraint_satisfaction(css, "f", "(* y1 y2)")
+            @test all(==(:unknown), r.status)
+            @test CG.check_constraint_satisfaction(css, "f", "(* 2 (+ y1 y2))").satisfied == [false, false]
+            @test CG.check_constraint_satisfaction(css, "f", "(+ y1 y2)").satisfied == [true, false]
+        finally
+            CG.CSAT_LINEAR_ONLY[] = false
+        end
+        # simultaneous renaming: swapped names must not cascade
+        @test CG.params_to_free_vars("(- x y)", ["x", "y"], ["y", "x"]) == "(- y x)"
+        @test CG.params_to_free_vars("(+ y1 y10)", ["y1", "y10"], ["a", "b"]) == "(+ a b)"
+    end
+
     @testset "CEGIS_CSAT_INPROCESS flag routes the stateless API" begin
         spec = _max2()
         for c in ("x0", "(ite (< x0 x1) x1 x0)", "(+ x0 x1)")

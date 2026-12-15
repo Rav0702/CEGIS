@@ -50,12 +50,12 @@ const CHECK_TREE_CALLS = Ref(0)     # number of programs constraint-checked befo
 const CHECK_TREE_PRUNED = Ref(0)    # programs rejected from the bank by a constraint
 
 export PartialSatResult, PartialSolutionBank, BankEntry,
-       FactScorer, FactStats, score!,
+       FactScorer, FactStats, score!, TestScorer, TestStats, rescore_bank!,
        RecombinationPolicy, RecombinationStats, GuardSynthStats, guard_completion!,
        evaluate_partial_satisfaction, candidate_exprs_from_rulenode,
        record!, building_blocks, complementary_cover, guided_partial_search,
        collect_satisfying, SeededCostBUIterator,
-       spec_integer_literals, observational_samples
+       spec_integer_literals, observational_samples, samples_for_params
 
 # -----------------------------------------------------------------------------
 # Evaluation
@@ -314,13 +314,21 @@ candidates. A final summary reports enumerations, skips, and total unknown check
 so you can confirm every constraint was actually decided by Z3.
 
 Scoring uses, in order of preference: `scorer` (a `FactScorer`, which caches results and
-decides constraints by lemma or stored counterexample before asking Z3), `csat_solver`
+decides constraints by lemma or stored counterexample before asking Z3, or a `TestScorer`,
+which decides them on counterexample tests), `csat_solver`
 (the warm in-process solver), or a subprocess Z3 call per constraint.
+
+`on_scored(program, result)`, if given, is called for every scored candidate.
 
 Returns `(; full, bank, enumerated, skipped, unknown_checks)` where `full` is the
 `BankEntry` of a complete solution (or `nothing`), and `bank` is the
 `PartialSolutionBank` of building blocks.
 """
+# Process-wide count of candidates yielded to `guided_partial_search`. Unlike the
+# per-round `enumerated` it survives a round being cut by an exception (benchmark drivers
+# read its delta).
+const ENUMERATED_TOTAL = Ref(0)
+
 function guided_partial_search(spec::CEXGeneration.Spec,
                                grammar::AbstractGrammar,
                                iterator;
@@ -331,7 +339,8 @@ function guided_partial_search(spec::CEXGeneration.Spec,
                                csat_solver=nothing,
                                scorer=nothing,
                                bank::Union{Nothing,PartialSolutionBank}=nothing,
-                               seen::Union{Nothing,Set{String}}=nothing)
+                               seen::Union{Nothing,Set{String}}=nothing,
+                               on_scored=nothing)
     bank = bank === nothing ? PartialSolutionBank(length(spec.constraints)) : bank
     full = nothing
     n = 0
@@ -357,6 +366,7 @@ function guided_partial_search(spec::CEXGeneration.Spec,
     while itstate !== nothing
         program, state = itstate
         n += 1
+        ENUMERATED_TOTAL[] += 1
         if n > max_enumerations || time() - start_time > max_time
             break
         end
@@ -387,7 +397,9 @@ function guided_partial_search(spec::CEXGeneration.Spec,
         scored += 1
         readable = rulenode2expr(program, grammar)
         subsets_before_record = length(bank.by_subset)
-        entry = record!(bank, freeze_state(program), readable, result)
+        frozen = freeze_state(program)
+        entry = record!(bank, frozen, readable, result)
+        on_scored === nothing || on_scored(frozen, result)
         new_subset = length(bank.by_subset) > subsets_before_record
 
         n_unknown += length(unknown_indices(result))
@@ -448,10 +460,16 @@ include("SeededBottomUp.jl")
 # Fact-reusing scorer: lemmas + stored counterexamples + cache, Z3 only for the rest.
 include("SatFacts.jl")
 
+# Test-based (counterexample) constraint fitness: the example-based control for the proof scorer.
+include("TestScorer.jl")
+
 # Idea B: steer ifelse recombination with the scorer's facts.
 include("Recombination.jl")
 
 # Idea D: guard synthesis for complementary pairs of building blocks.
 include("GuardSynthesis.jl")
+
+# Thesis RQ3: inputs and merge records of the bank's equivalence relations.
+include("EquivalenceRelations.jl")
 
 end # module PartialSat
